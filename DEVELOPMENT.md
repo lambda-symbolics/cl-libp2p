@@ -68,3 +68,43 @@ check is not a pass.
 Block release on unresolved safety findings. Add a reproducing test for
 confirmed defects. Passing these checks supplements manual review of the
 unsafe code and its callers.
+
+### Building and exercising the shim
+
+Use stable Rust with rustfmt and Clippy, GNU Make, a C/C++ toolchain and SBCL
+with CFFI available to ASDF. From the repository root:
+
+```sh
+make -C shim build
+make -C shim check
+```
+
+Load `shim/target/debug/libclp2p.so` on Linux or `libclp2p.dylib` on macOS.
+Keep it loaded until process exit. See [the ABI contract](shim/include/clp2p.h)
+for buffer ownership, limits and status codes, and [the CFFI test](shim/tests/cffi.lisp)
+for a complete loopback exchange. Both peers use fresh identities, TCP, Noise
+and Yamux. Register a protocol before opening a stream to the listening node's
+full address. Handle partial transfers in both directions.
+
+For safety checks, install nightly Rust with `rust-src` and Miri, upstream
+LLVM Clang, `cargo-audit` and `cargo-fuzz`:
+
+```sh
+rustup toolchain install nightly --component rust-src,miri
+cargo install --locked cargo-audit cargo-fuzz
+make -C shim audit miri fuzz
+make -C shim asan
+make -C shim tsan
+```
+
+On macOS, set `SAN_CC` to the upstream LLVM `clang` executable. Apple Clang
+can emit calls missing from Rust's ASan runtime. Review the macOS-only
+[LSan suppressions](shim/tests/lsan-macos.supp) when upgrading the toolchain
+or dependencies. Without them, `ASAN_OPTIONS=detect_leaks=1 shim/target/asan`
+reported 800 bytes of Darwin thread-local storage after 1, 10 and 100 cycles
+on arm64. The `futures-timer` helper runs for the life of the process.
+
+CI is configured for Linux. For macOS, run the checks locally and record
+`rustc -Vv`, `rustc +nightly -Vv`, the C compiler and SBCL versions.
+The fuzz smoke test covers ABI sequences and malformed text with valid
+storage. It does not exercise libp2p's wire decoders.

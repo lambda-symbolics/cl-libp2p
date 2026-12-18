@@ -1,0 +1,49 @@
+#![no_main]
+
+use clp2p::*;
+use libfuzzer_sys::fuzz_target;
+
+// Keep dialing impossible, even for a generated, syntactically valid address.
+// Exercise the address parser with a suffix that cannot contain a peer ID.
+fuzz_target!(|input: &[u8]| {
+    let mut dst = [0; 512];
+    let name = b"/fuzz";
+    // SAFETY: all input slices and the exclusive output array live through
+    // each call. Every length fits its backing allocation.
+    unsafe {
+        let node = clp2p_node_new(std::ptr::null(), 0);
+        assert!(node > 0);
+        let mut rest = input;
+        for _ in 0..16 {
+            let Some((&op, tail)) = rest.split_first() else {
+                break;
+            };
+            let len = (op as usize / 7).min(tail.len());
+            let (src, next) = tail.split_at(len);
+            rest = next;
+            let ptr = src.as_ptr();
+            let result = match op % 7 {
+                0 => clp2p_register(node, ptr, len),
+                1 => clp2p_accept(node, ptr, len, 0),
+                2 => clp2p_node_address(node, dst.as_mut_ptr(), op as usize),
+                3 => clp2p_close(node),
+                4 => clp2p_write(node, ptr, len, 0),
+                5 => clp2p_read(node, dst.as_mut_ptr(), len, 0),
+                _ => {
+                    let mut addr = src.to_vec();
+                    addr.push(0);
+                    clp2p_open(
+                        node,
+                        addr.as_ptr(),
+                        addr.len(),
+                        name.as_ptr(),
+                        name.len(),
+                        0,
+                    )
+                }
+            };
+            assert_ne!(result, -9, "panic caught at boundary");
+        }
+        assert!(matches!(clp2p_close(node), 0 | -2));
+    }
+});

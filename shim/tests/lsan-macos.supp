@@ -1,0 +1,4 @@
+# macOS dyld TLS destructor registration for the process-wide timer thread.
+# Identical 800 bytes total after 1, 10 and 100 node-pair lifecycles.
+leak:dyld::ThreadLocalVariables::addTermFunc
+leak:dyld::ThreadLocalVariables::instantiateVariable

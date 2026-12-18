@@ -1,0 +1,19 @@
+[package]
+name = "clp2p-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+clp2p = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "abi"
+path = "fuzz_targets/abi.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,4 @@
+/shim/target/
+/shim/fuzz/artifacts/
+/shim/fuzz/corpus/
+/shim/fuzz/target/

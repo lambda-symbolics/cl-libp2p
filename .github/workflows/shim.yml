@@ -1,0 +1,44 @@
+name: Shim
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y sbcl cl-cffi
+      - run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -Vv
+          sbcl --version
+          cc --version
+      - run: make -C shim check
+      - run: cargo install --locked cargo-audit
+      - run: make -C shim audit
+
+  safety:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [asan, tsan, miri, fuzz]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustc +nightly -Vv
+          clang --version
+      - if: matrix.check == 'miri'
+        run: rustup component add --toolchain nightly miri
+      - if: matrix.check == 'fuzz'
+        run: cargo install --locked cargo-fuzz
+      - run: make -C shim ${{ matrix.check }}
