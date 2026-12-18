@@ -1,3 +1,5 @@
+/result
+/result-*
 /shim/target/
 /shim/fuzz/artifacts/
 /shim/fuzz/corpus/

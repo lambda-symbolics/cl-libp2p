@@ -11,16 +11,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y sbcl cl-cffi
-      - run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
-          rustc -Vv
-          sbcl --version
-          cc --version
-      - run: make -C shim check
-      - run: cargo install --locked cargo-audit
-      - run: make -C shim audit
+      - uses: cachix/install-nix-action@v31
+      - run: nix build -L
+      - run: nix flake check -L
+      - run: nix develop -c cargo audit --file shim/Cargo.lock
 
   safety:
     runs-on: ubuntu-24.04
@@ -33,12 +27,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
-          rustc +nightly -Vv
-          clang --version
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop .#nightly -c rustc -Vv
       - if: matrix.check == 'miri'
-        run: rustup component add --toolchain nightly miri
+        run: >-
+          nix develop .#nightly -c cargo miri test --manifest-path shim/Cargo.toml
+          --target-dir shim/target/nix-miri --locked buffer::
       - if: matrix.check == 'fuzz'
-        run: cargo install --locked cargo-fuzz
-      - run: make -C shim ${{ matrix.check }}
+        run: nix develop ..#nightly -c cargo fuzz run --dev abi -- -runs=1000 -max_len=512
+        working-directory: shim
+      - if: matrix.check == 'asan' || matrix.check == 'tsan'
+        run: nix develop .#nightly -c bash shim/tests/sanitize.sh ${{ matrix.check }}
