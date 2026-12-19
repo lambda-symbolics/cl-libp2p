@@ -18,6 +18,32 @@
      (unwind-protect (progn ,@body)
        (checked (foreign-funcall "clp2p_close" :int64 ,var :int64)))))
 
+(defun pinned-read-under-gc (from to)
+  (let ((bytes (make-array 3 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (flet ((read-one (ptr timeout)
+             (foreign-funcall "clp2p_read" :int64 to :pointer ptr :size 1
+                              :uint32 timeout :int64)))
+      (let ((reader (sb-thread:make-thread
+                     (lambda ()
+                       (with-pointer-to-vector-data (ptr bytes)
+                         (loop for n = (read-one (inc-pointer ptr 1) 5000)
+                               unless (= n -5) return n))))))
+        (unwind-protect
+             (with-foreign-object (probe :uint8)
+               ;; BUSY means the other reader has entered Rust with BYTES pinned.
+               (loop repeat 1000
+                     for status = (read-one probe 0)
+                     when (= status -5) return t
+                     do (assert (= status -4)) (sleep 0.001)
+                     finally (error "Reader never acquired the stream"))
+               (sb-ext:gc :full t)
+               (assert (= -5 (read-one probe 0)))
+               (setf (mem-ref probe :uint8) 42)
+               (assert (= 1 (foreign-funcall "clp2p_write" :int64 from :pointer probe
+                                             :size 1 :uint32 5000 :int64))))
+          (assert (= 1 (sb-thread:join-thread reader))))
+        (assert (equalp bytes #(7 42 7)))))))
+
 (defun transfer (from to)
   (let ((size 65536))
     (with-foreign-objects ((input :uint8 size) (output :uint8 size))
@@ -50,6 +76,7 @@
                                                :pointer proto :size (length name) :uint32 5000 :int64))
               (with-handle (in (foreign-funcall "clp2p_accept" :int64 server :pointer proto
                                                 :size (length name) :uint32 5000 :int64))
+                (pinned-read-under-gc out in)
                 (transfer out in)
                 (transfer in out)))))))))
 (format t "CFFI: bidirectional loopback with full GC passed~%")

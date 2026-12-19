@@ -31,6 +31,53 @@ static void *blocked_accept(void *arg) {
     return NULL;
 }
 
+struct event_waiter {
+    int64_t node, result;
+    uint8_t bytes[CLP2P_EVENT_SIZE];
+};
+
+static void *blocked_event(void *arg) {
+    struct event_waiter *w = arg;
+    do {
+        w->result = clp2p_next_event(w->node, w->bytes, sizeof(w->bytes), WAIT);
+    } while (w->result == CLP2P_BUSY);
+    return NULL;
+}
+
+static pthread_t start_event_wait(struct event_waiter *w) {
+    pthread_t thread;
+    uint8_t probe[CLP2P_EVENT_SIZE];
+    assert(!pthread_create(&thread, NULL, blocked_event, w));
+    // BUSY proves the worker holds the inbox lock. No peers can send notices.
+    for (unsigned i = 0; i < 1000; ++i) {
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+        int64_t n = clp2p_next_event(w->node, probe, sizeof(probe), 0);
+        if (n == CLP2P_BUSY) return thread;
+        assert(n == CLP2P_TIMEOUT);
+    }
+    assert(0);
+    return thread;
+}
+
+static void event_wakeups(void) {
+    struct event_waiter w = {.node = clp2p_node_new(NULL, 0)};
+    assert(w.node > 0);
+    assert(clp2p_register(w.node, PROTO) == 0);
+    int64_t request = clp2p_submit(w.node, CLP2P_ACCEPT, NULL, 0, PROTO, CLP2P_FOREVER);
+    assert(request > 0);
+    pthread_t thread = start_event_wait(&w);
+    assert(clp2p_cancel(w.node, request) == 0);
+    assert(!pthread_join(thread, NULL));
+    int64_t fields[3];
+    assert(w.result == (int64_t)sizeof(fields));
+    memcpy(fields, w.bytes, sizeof(fields));
+    assert(fields[0] == CLP2P_COMPLETE && fields[1] == request && fields[2] == CLP2P_CANCELLED);
+
+    thread = start_event_wait(&w);
+    assert(clp2p_close(w.node) == 0);
+    assert(!pthread_join(thread, NULL));
+    assert(w.result == CLP2P_CLOSED);
+}
 static int64_t completion(int64_t node, int64_t request) {
     uint8_t bytes[CLP2P_EVENT_SIZE];
     int64_t fields[3];
@@ -122,6 +169,9 @@ static void exchange(void) {
 int main(void) {
     assert(clp2p_abi_version() == CLP2P_ABI_VERSION);
     assert(clp2p_node_new(NULL, 1) == CLP2P_INVALID);
-    for (int i = 0; i < CYCLES; ++i) exchange();
+    for (int i = 0; i < CYCLES; ++i) {
+        event_wakeups();
+        exchange();
+    }
     printf("C ABI: %d loopback cycles passed\n", CYCLES);
 }

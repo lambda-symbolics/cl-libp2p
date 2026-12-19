@@ -13,6 +13,21 @@ fuzz_target!(|input: &[u8]| {
     unsafe {
         let node = clp2p_node_new(std::ptr::null(), 0);
         assert!(node > 0);
+        // Reach both limits even with short seeds and a 512-byte fuzz input cap.
+        let mut text = [b'a'; 513];
+        text[0] = b'/';
+        for (byte, &seed) in text[1..].iter_mut().zip(input) {
+            *byte = b'!' + seed % 94;
+        }
+        for len in [1, 2, 127, 128, 129] {
+            let expected = if (2..=128).contains(&len) { 0 } else { -1 };
+            assert_eq!(clp2p_register(node, text.as_ptr(), len), expected);
+        }
+        for len in [511, 512, 513] {
+            text[len - 1] = 0;
+            let status = clp2p_open(node, text.as_ptr(), len, name.as_ptr(), name.len(), 0);
+            assert_eq!(status, -1);
+        }
         let mut rest = input;
         for _ in 0..16 {
             let Some((&op, tail)) = rest.split_first() else {
