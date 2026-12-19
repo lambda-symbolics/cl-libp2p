@@ -8,6 +8,16 @@
 - Keep the libp2p swarm, Tokio runtime and live network objects in Rust.
 - Keep the versioned C ABI small enough to review in full. Isolate CFFI
   declarations from the public Lisp API.
+- Submit connect, open and accept through ABI v2. In [events.rs](shim/src/events.rs),
+  reserve one completion slot per outstanding request. Keep the node and its
+  runtime out of spawned tasks. Attach stream handles at collection time.
+- Use one Bordeaux Threads dispatcher per node in [api.lisp](src/api.lisp).
+  Publish requests under the node lock before dispatching results. Release
+  the lock before waiting in C, joining a thread or signalling an error.
+  Keep peer notices separate from completions. Run application code on
+  caller threads or through the optional Jobpond adapter.
+- Transfer octets directly from Lisp threads through [ffi.lisp](src/ffi.lisp).
+  Keep the dispatcher out of the data path.
 
 ## Safety
 
@@ -69,7 +79,7 @@ Block release on unresolved safety findings. Add a reproducing test for
 confirmed defects. Passing these checks supplements manual review of the
 unsafe code and its callers.
 
-### Building and exercising the shim
+### Building and testing
 
 Use Nix with flakes enabled. From the repository root:
 
@@ -80,9 +90,21 @@ nix flake check -L
 
 `nix build` compiles the release shim, runs the Rust tests and installs
 `result/include/clp2p.h` and `result/lib/libclp2p.so` (`libclp2p.dylib` on
-macOS). Use `nix flake check` for rustfmt, Clippy and the C and SBCL/CFFI
-loopback tests against the installed library. Run `nix develop` for an
-interactive shell with the pinned Rust and Lisp tools.
+macOS). Use `nix flake check` for rustfmt, Clippy, C and CFFI loopbacks and
+[public API tests](tests/api.lisp), including cancellation, shutdown and
+out-of-order completion. Run `nix develop` for the pinned Rust and Lisp tools.
+
+To run the public tests interactively after `nix build`, start SBCL with
+`nix develop -c sbcl` in the repository root:
+
+```lisp
+(require :asdf)
+(asdf:load-asd (truename "cl-libp2p.asd"))
+(asdf:test-system "cl-libp2p")
+```
+
+For the [optional adapter tests](tests/jobpond.lisp), make `cl-jobpond.asd`
+visible to ASDF and run `(asdf:test-system "cl-libp2p/jobpond")` separately.
 
 Load the shared library from `result/lib`.
 Keep it loaded until process exit. See [the ABI contract](shim/include/clp2p.h)

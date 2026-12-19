@@ -1,7 +1,7 @@
 //! One swarm per node. The worker never holds a Node or calls foreign code.
 #![forbid(unsafe_code)]
 
-use crate::{Error, Result};
+use crate::{Error, Result, events::Events};
 use futures::{
     AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{ReadHalf, WriteHalf},
@@ -112,6 +112,7 @@ struct Dial {
 async fn drive(
     mut swarm: Swarm<Network>,
     mut commands: mpsc::Receiver<Dial>,
+    notices: mpsc::Sender<Notice>,
     stop: CancellationToken,
 ) {
     let _guard = stop.clone().drop_guard();
@@ -138,10 +139,14 @@ async fn drive(
                 else { let _ = reply.send(Err(Error::Io)); }
             }
             event = swarm.select_next_some() => match event {
-                SwarmEvent::ConnectionEstablished { connection_id, .. } => {
+                SwarmEvent::ConnectionEstablished { connection_id, peer_id, .. } => {
                     connections += 1;
                     if connections > CONNECTION_BUDGET { return; }
+                    notify(&notices, Notice::Connected(peer_id));
                     if let Some(reply) = pending.remove(&connection_id) { let _ = reply.send(Ok(())); }
+                }
+                SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                    notify(&notices, Notice::Disconnected(peer_id));
                 }
                 SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
                     if let Some(reply) = pending.remove(&connection_id) { let _ = reply.send(Err(Error::Io)); }
@@ -153,13 +158,42 @@ async fn drive(
     }
 }
 
+pub enum Notice {
+    Connected(PeerId),
+    Disconnected(PeerId),
+    Overflow,
+}
+
+// Only the swarm produces notices. Reserve its last queue position for an
+// explicit gap marker. A slow observer must never stall network progress.
+fn notify(tx: &mpsc::Sender<Notice>, notice: Notice) {
+    let notice = if tx.capacity() <= 1 {
+        Notice::Overflow
+    } else {
+        notice
+    };
+    let _ = tx.try_send(notice);
+}
+
+type Incoming = Arc<tokio::sync::Mutex<IncomingStreams>>;
+
+// A Tokio task must never hold the node that owns its Runtime. Attach the
+// node on the calling thread only when the stream is actually collected.
+pub struct PendingStream(PeerId, Stream, OwnedSemaphorePermit);
+
+impl PendingStream {
+    pub fn attach(self, node: &Arc<Node>) -> Channel {
+        Channel::new(node.clone(), self.0, self.1, self.2)
+    }
+}
 pub struct Node {
     pub address: String,
     pub stop: CancellationToken,
-    runtime: Runtime,
+    pub(crate) runtime: Runtime,
+    pub events: Events,
     dial: mpsc::Sender<Dial>,
     control: Control,
-    incoming: Mutex<HashMap<StreamProtocol, Arc<Mutex<IncomingStreams>>>>,
+    incoming: Mutex<HashMap<StreamProtocol, Incoming>>,
     slots: Arc<Semaphore>,
     _permit: OwnedSemaphorePermit,
 }
@@ -203,10 +237,12 @@ impl Node {
         let control = swarm.behaviour().streams.new_control();
         let (dial, commands) = mpsc::channel(8);
         let stop = CancellationToken::new();
-        runtime.spawn(drive(swarm, commands, stop.clone()));
+        let (events, notices) = Events::new();
+        runtime.spawn(drive(swarm, commands, notices, stop.clone()));
         Ok(Self {
             address,
             stop,
+            events,
             runtime,
             dial,
             control,
@@ -216,7 +252,7 @@ impl Node {
         })
     }
 
-    fn wait<T>(
+    pub(crate) fn wait<T>(
         &self,
         stop: &CancellationToken,
         ms: u32,
@@ -250,7 +286,7 @@ impl Node {
             .clone()
             .accept(protocol.clone())
             .map_err(|_| Error::Io)?;
-        map.insert(protocol, Arc::new(Mutex::new(incoming)));
+        map.insert(protocol, Arc::new(tokio::sync::Mutex::new(incoming)));
         Ok(())
     }
 
@@ -261,7 +297,10 @@ impl Node {
             .map_err(|_| Error::Busy)
     }
 
-    pub fn accept(self: &Arc<Self>, protocol: StreamProtocol, ms: u32) -> Result<Channel> {
+    pub fn accepting(
+        &self,
+        protocol: StreamProtocol,
+    ) -> Result<impl Future<Output = Result<PendingStream>> + use<>> {
         let incoming = self
             .incoming
             .lock()
@@ -270,11 +309,16 @@ impl Node {
             .cloned()
             .ok_or(Error::Invalid)?;
         let slot = self.slot()?;
-        let mut rx = incoming.try_lock().map_err(|_| Error::Busy)?;
-        let (peer, stream) = self.wait(&self.stop, ms, async {
-            rx.next().await.ok_or(Error::Closed)
-        })?;
-        Ok(Channel::new(self.clone(), peer, stream, slot))
+        let mut rx = incoming.try_lock_owned().map_err(|_| Error::Busy)?;
+        Ok(async move {
+            let (peer, stream) = rx.next().await.ok_or(Error::Closed)?;
+            Ok(PendingStream(peer, stream, slot))
+        })
+    }
+
+    pub fn accept(self: &Arc<Self>, protocol: StreamProtocol, ms: u32) -> Result<Channel> {
+        let pending = self.wait(&self.stop, ms, self.accepting(protocol)?)?;
+        Ok(pending.attach(self))
     }
 
     pub fn open(
@@ -283,22 +327,39 @@ impl Node {
         protocol: StreamProtocol,
         ms: u32,
     ) -> Result<Channel> {
+        let pending = self.wait(&self.stop, ms, self.opening(remote, protocol)?)?;
+        Ok(pending.attach(self))
+    }
+
+    pub fn connecting(&self, remote: &str) -> Result<impl Future<Output = Result<PeerId>> + use<>> {
         let (peer, address) = destination(remote)?;
-        let slot = self.slot()?;
-        let (stream, slot) = self.wait(&self.stop, ms, async {
+        let dial = self.dial.clone();
+        Ok(async move {
             let (reply, result) = oneshot::channel();
-            self.dial
-                .try_send(Dial {
-                    peer,
-                    address,
-                    reply,
-                })
-                .map_err(|_| Error::Busy)?;
+            dial.try_send(Dial {
+                peer,
+                address,
+                reply,
+            })
+            .map_err(|_| Error::Busy)?;
             result.await.map_err(|_| Error::Closed)??;
+            Ok(peer)
+        })
+    }
+
+    pub fn opening(
+        &self,
+        remote: &str,
+        protocol: StreamProtocol,
+    ) -> Result<impl Future<Output = Result<PendingStream>> + use<>> {
+        let connected = self.connecting(remote)?;
+        let slot = self.slot()?;
+        let mut control = self.control.clone();
+        let stop = self.stop.clone();
+        Ok(async move {
+            let peer = connected.await?;
             // Dropping open_stream after enqueue does not retract the request.
             // Keep its slot until negotiation finishes, even on caller timeout.
-            let mut control = self.control.clone();
-            let stop = self.stop.clone();
             tokio::spawn(async move {
                 let guard = stop.drop_guard();
                 // A stuck internal queue must not retain permits forever. If it
@@ -307,15 +368,16 @@ impl Node {
                     .await
                     .map_err(|_| Error::Timeout)?;
                 guard.disarm();
-                result.map(|s| (s, slot)).map_err(|e| match e {
-                    OpenStreamError::UnsupportedProtocol(_) => Error::Unsupported,
-                    _ => Error::Io,
-                })
+                result
+                    .map(|s| PendingStream(peer, s, slot))
+                    .map_err(|e| match e {
+                        OpenStreamError::UnsupportedProtocol(_) => Error::Unsupported,
+                        _ => Error::Io,
+                    })
             })
             .await
             .map_err(|_| Error::Panic)?
-        })?;
-        Ok(Channel::new(self.clone(), peer, stream, slot))
+        })
     }
 }
 

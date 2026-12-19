@@ -31,6 +31,26 @@ static void *blocked_accept(void *arg) {
     return NULL;
 }
 
+static int64_t completion(int64_t node, int64_t request) {
+    uint8_t bytes[CLP2P_EVENT_SIZE];
+    int64_t fields[3];
+    assert(request > 0);
+    assert(clp2p_next_event(node, NULL, sizeof(bytes), 0) == CLP2P_INVALID);
+    assert(clp2p_next_event(node, bytes, sizeof(bytes)-1, 0) == CLP2P_SHORT);
+    for (int i = 0; i < 4; ++i) {
+        int64_t n = clp2p_next_event(node, bytes, sizeof(bytes), WAIT);
+        assert(n >= 24);
+        memcpy(fields, bytes, sizeof(fields));
+        if (fields[0] == CLP2P_COMPLETE) {
+            assert(n == 24 && fields[1] == request);
+            assert(clp2p_cancel(node, request) == CLP2P_HANDLE);
+            return fields[2];
+        }
+        assert(n > 24 && (fields[0] == CLP2P_CONNECTED || fields[0] == CLP2P_DISCONNECTED));
+    }
+    assert(0);
+    return -1;
+}
 static void exchange(void) {
     int64_t server = clp2p_node_new(SPAN("/ip4/127.0.0.1/tcp/0"));
     int64_t client = clp2p_node_new(NULL, 0);
@@ -42,6 +62,9 @@ static void exchange(void) {
     assert(clp2p_node_address(server, addr, sizeof(addr)) == n);
     assert(clp2p_register(server, PROTO) == 0);
     assert(clp2p_accept(server, PROTO, 0) == CLP2P_TIMEOUT);
+    int64_t pending = clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, WAIT);
+    assert(pending > 0 && clp2p_cancel(server, pending) == 0);
+    assert(completion(server, pending) == CLP2P_CANCELLED);
     // A valid but unrelated identity must fail before stream negotiation.
     int64_t other = clp2p_node_new(NULL, 0);
     uint8_t wrong[512];
@@ -52,8 +75,11 @@ static void exchange(void) {
     assert(clp2p_open(client, wrong, n, PROTO, WAIT) == CLP2P_IO);
     assert(clp2p_close(other) == 0);
     assert(clp2p_open(client, addr, n, SPAN("/unsupported"), WAIT) == CLP2P_UNSUPPORTED);
-    int64_t out = clp2p_open(client, addr, n, PROTO, WAIT);
-    int64_t in = clp2p_accept(server, PROTO, WAIT);
+    int64_t a = clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, WAIT);
+    int64_t b = clp2p_submit(client, CLP2P_OPEN, addr, n, PROTO, WAIT);
+    memset(addr, 0, sizeof(addr)); // submission must copy inputs
+    int64_t out = completion(client, b);
+    int64_t in = completion(server, a);
     assert(out > 0 && in > 0);
     assert(clp2p_node_address(out, NULL, 0) == CLP2P_HANDLE);
     assert(clp2p_read(client, data, 1, 0) == CLP2P_HANDLE);

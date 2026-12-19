@@ -18,7 +18,11 @@
           inherit (pkgs) lib stdenv rustPlatform;
           manifest = (builtins.fromTOML (builtins.readFile ./shim/Cargo.toml)).package;
           library = "libclp2p${stdenv.hostPlatform.extensions.sharedLibrary}";
-          sbcl = pkgs.sbcl.withPackages (p: [ p.cffi ]);
+          sbcl = pkgs.sbcl.withPackages (p: [ p.cffi p.bordeaux-threads ]);
+          lispSource = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [ ./cl-libp2p.asd ./src ./tests ];
+          };
           shim = rustPlatform.buildRustPackage {
             pname = manifest.name;
             inherit (manifest) version;
@@ -56,6 +60,11 @@
                 -L${shim}/lib -lclp2p -Wl,-rpath,${shim}/lib -o abi
               ./abi
               sbcl --script ${./shim/tests/cffi.lisp} ${shim}/lib/${library}
+              cd ${lispSource}
+              export CLP2P_LIBRARY=${shim}/lib/${library}
+              sbcl --non-interactive --eval '(require :asdf)' \
+                --eval '(asdf:load-asd (truename "cl-libp2p.asd"))' \
+                --eval '(asdf:test-system "cl-libp2p")'
               touch "$out"
             '';
             lint = stdenv.mkDerivation {

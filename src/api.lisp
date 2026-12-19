@@ -1,0 +1,242 @@
+(defpackage #:cl-libp2p
+  (:nicknames #:p2p)
+  (:use #:cl)
+  (:local-nicknames (#:ffi #:cl-libp2p.ffi))
+  (:export #:node #:make-node #:with-node #:node-address #:close-node
+           #:register-protocol #:connect #:connect-async
+           #:open-stream #:open-stream-async #:accept-stream #:accept-stream-async
+           #:peer-stream #:stream-peer #:read-octets #:write-octets #:close-stream
+           #:request #:request-id #:request-ready-p #:await #:cancel
+           #:next-event #:event #:peer-connected #:peer-disconnected #:event-overflow #:peer
+           #:p2p-error #:error-status #:error-operation #:p2p-timeout #:p2p-closed
+           #:p2p-busy #:p2p-cancelled #:unsupported-protocol))
+(in-package #:cl-libp2p)
+
+(define-condition p2p-error (error)
+  ((status :initarg :status :reader error-status)
+   (operation :initarg :operation :reader error-operation))
+  (:report (lambda (c s)
+             (format s "libp2p ~A: ~A" (error-operation c) (error-status c)))))
+(define-condition p2p-timeout (p2p-error) ())
+(define-condition p2p-closed (p2p-error) ())
+(define-condition p2p-busy (p2p-error) ())
+(define-condition p2p-cancelled (p2p-error) ())
+(define-condition unsupported-protocol (p2p-error) ())
+
+(defun checked (value operation)
+  (when (and (integerp value) (minusp value))
+    (error (case value
+             ((-2 -7) 'p2p-closed) (-4 'p2p-timeout) (-5 'p2p-busy)
+             (-8 'unsupported-protocol) (-10 'p2p-cancelled) (t 'p2p-error))
+           :operation operation
+           :status (case value
+                     (-1 :invalid) (-2 :stale-handle) (-3 :short-buffer)
+                     (-4 :timeout) (-5 :busy) (-6 :io) (-7 :closed)
+                     (-8 :unsupported) (-9 :panic) (-10 :cancelled) (t value))))
+  value)
+
+(defun milliseconds (seconds)
+  (check-type seconds (real 0 *))
+  (let ((ms (ceiling (* 1000 (rational seconds)))))
+    (check-type ms (unsigned-byte 32))
+    ms))
+
+(defclass node ()
+  ((handle :initarg :handle :reader handle)
+   (lock :initform (bt2:make-lock) :reader node-lock)
+   (dispatcher :accessor dispatcher)
+   (failure :initform nil :accessor failure)
+   (requests :initform (make-hash-table) :reader requests)
+   (events :initform nil :accessor events)
+   (available :initform (bt2:make-condition-variable) :reader available)))
+
+(defclass peer-stream ()
+  ((handle :initarg :handle :reader handle)))
+
+(defclass request ()
+  ((node :initarg :node :reader request-node)
+   (id :initarg :id :reader request-id)
+   (operation :initarg :operation :reader operation)
+   (ready :initform (bt2:make-condition-variable) :reader ready)
+   ;; NIL means pending. Otherwise T, a peer stream, or a negative status.
+   (result :initform nil :accessor result)))
+
+(defclass event () ())
+(defclass peer-event (event) ((peer :initarg :peer :reader peer)))
+(defclass peer-connected (peer-event) ())
+(defclass peer-disconnected (peer-event) ())
+(defclass event-overflow (event) ())
+
+(defun settle (request value)
+  (setf (result request) value)
+  (bt2:condition-broadcast (ready request)))
+
+(defun shutdown (node reason)
+  ;; Exactly one caller owns the native close. Never join under the node lock.
+  (when (bt2:with-lock-held ((node-lock node))
+          (unless (failure node)
+            (setf (failure node) reason (events node) nil)
+            (loop for request being the hash-values of (requests node)
+                  do (settle request reason))
+            (clrhash (requests node))
+            (bt2:condition-broadcast (available node))
+            t))
+    (ffi:release (handle node))
+    t))
+
+(defun complete (node id status)
+  (let ((request (gethash id (requests node))))
+    (unless request (error "Unknown libp2p request ~D" id))
+    (settle request (cond ((minusp status) status)
+                          ((zerop status) t)
+                          (t (make-instance 'peer-stream :handle status))))
+    (remhash id (requests node))))
+
+(defun enqueue (node kind peer)
+  ;; Reserve the final position for a gap marker. Never block completions
+  ;; behind an application that isn't reading peer events.
+  (let ((size (length (events node))))
+    (when (< size 64)
+      (let ((event (ecase (if (= size 63) 4 kind)
+                     (2 (make-instance 'peer-connected :peer peer))
+                     (3 (make-instance 'peer-disconnected :peer peer))
+                     (4 (make-instance 'event-overflow)))))
+        (setf (events node) (nconc (events node) (list event)))
+        (bt2:condition-notify (available node))))))
+
+(defun dispatch (node)
+  (let ((reason -7))
+    (unwind-protect
+         (handler-case
+             (loop
+               (multiple-value-bind (kind id status peer) (ffi:receive (handle node))
+                 (bt2:with-lock-held ((node-lock node))
+                   (cond ((failure node) (return))
+                         ((= kind -4)) ; maximum native wait elapsed
+                         ((minusp kind) (setf reason kind) (return))
+                         ((= kind 1) (complete node id status))
+                         (t (enqueue node kind peer))))))
+           (error (c) (setf reason c)))
+      (shutdown node reason))))
+
+(defun make-node (&key (listen ""))
+  "Create a fresh identity. Omit LISTEN for a dial-only node."
+  (ffi:ensure-library)
+  (let ((id (checked (ffi:new-node listen) :make-node)) (started nil))
+    (unwind-protect
+         (let ((node (make-instance 'node :handle id)))
+           (setf (dispatcher node) (bt2:make-thread (lambda () (dispatch node))
+                                                   :name "cl-libp2p dispatcher")
+                 started t)
+           node)
+      (unless started (ffi:release id)))))
+
+(defun close-node (node)
+  "Stop the node and wake pending callers. Safe to repeat."
+  (when (shutdown node -7)
+    (bt2:join-thread (dispatcher node))
+    t))
+
+(defmacro with-node ((var &rest options) &body body)
+  `(let ((,var (make-node ,@options)))
+     (unwind-protect (progn ,@body) (close-node ,var))))
+
+(defun node-address (node)
+  (check-type node node)
+  (checked (ffi:address (handle node)) :node-address))
+
+(defun register-protocol (node name)
+  (check-type node node)
+  (checked (ffi:register-protocol (handle node) name) :register-protocol)
+  name)
+
+(defun check-result (value operation)
+  (if (typep value 'condition) (error value) (checked value operation)))
+
+(defun submit (node operation address name timeout)
+  (let ((ms (milliseconds timeout)))
+    ;; Publish the request before the dispatcher can process its result.
+    (check-result
+     (bt2:with-lock-held ((node-lock node))
+       (or (failure node)
+           (let ((id (ffi:submit (handle node) operation address name ms)))
+             (if (minusp id) id
+                 (setf (gethash id (requests node))
+                       (make-instance 'request :node node :operation operation :id id))))))
+     operation)))
+
+(defun connect-async (node address &key (timeout 10))
+  (submit node :connect address "" timeout))
+
+(defun open-stream-async (node address protocol &key (timeout 10))
+  (submit node :open address protocol timeout))
+
+(defun accept-stream-async (node protocol &key (timeout 10))
+  (submit node :accept "" protocol timeout))
+
+(defun request-ready-p (request)
+  (bt2:with-lock-held ((node-lock (request-node request)))
+    (not (null (result request)))))
+
+(defun cancel (request)
+  "Return true if cancellation won the race with completion."
+  (let* ((node (request-node request))
+         (status (bt2:with-lock-held ((node-lock node))
+                   (unless (result request)
+                     (ffi:cancel (handle node) (request-id request))))))
+    (when (and status (/= status -2))
+      (checked status :cancel)
+      t)))
+
+(defun wait-for (node condition timeout take)
+  ;; Recheck on every wakeup, including spurious ones, against one deadline.
+  (check-type timeout (or null (real 0 *)))
+  (let ((deadline (when timeout (+ (get-internal-real-time)
+                                    (ceiling (* timeout internal-time-units-per-second))))))
+    (bt2:with-lock-held ((node-lock node))
+      (loop for value = (funcall take)
+            when value return value
+            do (let ((left (when deadline (- deadline (get-internal-real-time)))))
+                 (when (and left (not (plusp left))) (return nil))
+                 (bt2:condition-wait condition (node-lock node)
+                                     :timeout (when left (/ left internal-time-units-per-second))))))))
+
+(defun await (request &key timeout)
+  "Wait for a result. A local wait timeout leaves the request pending."
+  (let ((value (wait-for (request-node request) (ready request) timeout
+                         (lambda () (result request)))))
+    (if value (check-result value (operation request)) (checked -4 :await))))
+
+(defun next-event (node &key timeout)
+  "Take one unsolicited event. Return NIL after TIMEOUT seconds. Zero polls."
+  (check-result (wait-for node (available node) timeout
+                          (lambda () (or (failure node) (pop (events node)))))
+                :next-event))
+
+(defun connect (node address &key (timeout 10))
+  (await (connect-async node address :timeout timeout)))
+
+(defun open-stream (node address protocol &key (timeout 10))
+  (await (open-stream-async node address protocol :timeout timeout)))
+
+(defun accept-stream (node protocol &key (timeout 10))
+  (await (accept-stream-async node protocol :timeout timeout)))
+
+(defun stream-peer (stream)
+  (check-type stream peer-stream)
+  (checked (ffi:peer (handle stream)) :stream-peer))
+
+(defun close-stream (stream)
+  (check-type stream peer-stream)
+  (let ((status (ffi:release (handle stream))))
+    (unless (= status -2) (checked status :close-stream) t)))
+
+(defun read-octets (stream bytes &key (start 0) (end (length bytes)) (timeout 10))
+  "Read up to END - START octets. Return count, zero at EOF for nonempty spans."
+  (check-type stream peer-stream)
+  (checked (ffi:transfer (handle stream) :read bytes start end (milliseconds timeout)) :read))
+
+(defun write-octets (stream bytes &key (start 0) (end (length bytes)) (timeout 10))
+  "Return the number of octets accepted, possibly a partial write."
+  (check-type stream peer-stream)
+  (checked (ffi:transfer (handle stream) :write bytes start end (milliseconds timeout)) :write))

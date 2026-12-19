@@ -22,13 +22,16 @@ fuzz_target!(|input: &[u8]| {
             let (src, next) = tail.split_at(len);
             rest = next;
             let ptr = src.as_ptr();
-            let result = match op % 7 {
+            let result = match op % 10 {
                 0 => clp2p_register(node, ptr, len),
                 1 => clp2p_accept(node, ptr, len, 0),
                 2 => clp2p_node_address(node, dst.as_mut_ptr(), op as usize),
                 3 => clp2p_close(node),
                 4 => clp2p_write(node, ptr, len, 0),
                 5 => clp2p_read(node, dst.as_mut_ptr(), len, 0),
+                6 => clp2p_submit(node, 3, std::ptr::null(), 0, ptr, len, 0),
+                7 => clp2p_cancel(node, len as i64),
+                8 => clp2p_next_event(node, dst.as_mut_ptr(), op as usize, 0),
                 _ => {
                     let mut addr = src.to_vec();
                     addr.push(0);

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define CLP2P_ABI_VERSION 1u
+#define CLP2P_ABI_VERSION 2u
 #define CLP2P_MAX_IO 65536u
 #define CLP2P_INVALID     (-1)
 #define CLP2P_HANDLE      (-2)
@@ -19,6 +19,7 @@ extern "C" {
 #define CLP2P_CLOSED      (-7)
 #define CLP2P_UNSUPPORTED (-8)
 #define CLP2P_PANIC       (-9)
+#define CLP2P_CANCELLED  (-10)
 
 /* Check the version before any other call. Success is nonnegative. Handles
  * are positive, opaque and local to this library instance. All spans belong
@@ -59,6 +60,31 @@ int64_t clp2p_accept(int64_t node, const uint8_t *name, size_t len, uint32_t ms)
 int64_t clp2p_open(int64_t node, const uint8_t *addr, size_t alen,
                    const uint8_t *name, size_t len, uint32_t ms);
 
+/* Submit a command without blocking. CONNECT takes an address, OPEN an
+ * address and protocol, ACCEPT a registered protocol. Pass length zero for
+ * unused spans. Return a positive node-local request ID or a status. At most
+ * 64 uncollected requests. Each gets one completion unless the node closes.
+ * Cancel marks an uncollected request CANCELLED (even if already queued).
+ * It cannot undo network traffic. HANDLE means collection won the race. */
+#define CLP2P_CONNECT 1u
+#define CLP2P_OPEN    2u
+#define CLP2P_ACCEPT  3u
+int64_t clp2p_submit(int64_t node, uint32_t op, const uint8_t *addr, size_t alen,
+                     const uint8_t *name, size_t len, uint32_t ms);
+int64_t clp2p_cancel(int64_t node, int64_t request);
+
+/* Single consumer. Supply at least EVENT_SIZE bytes, else SHORT without
+ * consuming. Returns byte count: three native-endian int64_t fields (kind,
+ * request, result; use memcpy), followed by an optional ASCII peer ID.
+ * COMPLETE: result is zero for CONNECT, a stream handle for OPEN/ACCEPT,
+ * or a negative status. Peer notices have request=result=0. Their separate
+ * bounded queue reports gaps with OVERFLOW. Closing wakes the consumer. */
+#define CLP2P_EVENT_SIZE   152u
+#define CLP2P_COMPLETE       1
+#define CLP2P_CONNECTED      2
+#define CLP2P_DISCONNECTED   3
+#define CLP2P_OVERFLOW       4
+int64_t clp2p_next_event(int64_t node, uint8_t *dst, size_t cap, uint32_t ms);
 /* Transfer up to CLP2P_MAX_IO bytes. Return count, possibly partial. Zero
  * length is a no-op. A zero read with nonzero capacity means EOF. A write
  * acknowledges local acceptance only. One reader and one writer may overlap. */

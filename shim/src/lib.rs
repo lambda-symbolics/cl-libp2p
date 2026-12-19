@@ -2,6 +2,7 @@
 //! See include/clp2p.h for the shared storage and threading contract.
 
 mod buffer;
+mod events;
 mod handles;
 mod node;
 
@@ -17,6 +18,7 @@ enum Error {
     Closed = -7,
     Unsupported = -8,
     Panic = -9,
+    Cancelled = -10,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -38,7 +40,7 @@ fn boundary(id: i64, op: impl FnOnce() -> Result<i64> + std::panic::UnwindSafe) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clp2p_abi_version() -> u32 {
-    1
+    2
 }
 
 /// # Safety
@@ -107,6 +109,43 @@ pub unsafe extern "C" fn clp2p_open(
     })
 }
 
+/// # Safety
+/// `addr` and `name` must be readable for `alen` and `len` per clp2p.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_submit(
+    id: i64,
+    op: u32,
+    addr: *const u8,
+    alen: usize,
+    name: *const u8,
+    len: usize,
+    ms: u32,
+) -> i64 {
+    boundary(id, || {
+        // SAFETY: both caller spans are readable until return. No pointers escape.
+        let (addr, name) = unsafe { (buffer::text(addr, alen)?, buffer::text(name, len)?) };
+        handles::node(id)?.submit(op, &addr, &name, ms)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clp2p_cancel(id: i64, request: i64) -> i64 {
+    boundary(id, || handles::node(id)?.events.cancel(request))
+}
+
+/// # Safety
+/// `dst` must supply `cap` exclusive writable bytes as specified in clp2p.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_next_event(id: i64, dst: *mut u8, cap: usize, ms: u32) -> i64 {
+    boundary(id, || {
+        let node = handles::node(id)?;
+        if cap < events::EVENT_SIZE {
+            return Err(Error::Short);
+        }
+        // SAFETY: caller provides exclusive output. Validate before dequeue.
+        unsafe { buffer::output(dst, cap, || node.next_event(id, ms)) }
+    })
+}
 /// # Safety
 /// `dst` must supply `cap` exclusive writable bytes as specified in clp2p.h.
 #[unsafe(no_mangle)]
