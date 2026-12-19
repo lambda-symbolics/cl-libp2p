@@ -246,14 +246,38 @@
                             (closed () nil))
              while ,event do (locally ,@body)))))
 
+(defun discard-request (request)
+  ;; Collection can beat cancellation before the dispatcher acquires NODE-LOCK.
+  ;; Drain the private request in either case, without signalling its error
+  ;; over the original nonlocal exit. Never do this for a shared async wait.
+  (let ((node (request-node request)))
+    (bt2:with-lock-held ((node-lock node))
+      (unless (result request)
+        (ffi:cancel (handle node) (request-id request))))
+    (let ((value (wait-for node (ready request) nil (lambda () (result request)))))
+      (when (typep value 'peer-stream) (close value)))))
+
+(defmacro with-private-request ((var submission) &body body)
+  "Own a synchronous request until BODY returns normally."
+  (let ((done (gensym "CLAIMED")))
+    `(let ((,var nil) (,done nil))
+       (unwind-protect
+            (progn
+              ;; Publish the owner before allowing an asynchronous interrupt.
+              #+sbcl (sb-sys:without-interrupts (setf ,var ,submission))
+              #-sbcl (setf ,var ,submission)
+              (multiple-value-prog1 (progn ,@body) (setf ,done t)))
+         (when (and ,var (not ,done)) (discard-request ,var))))))
+
 (defun connect (node address &key (timeout 10))
-  (await (connect-async node address :timeout timeout)))
+  (with-private-request (r (connect-async node address :timeout timeout)) (await r)))
 
 (defun open-stream (node address protocol &key (timeout 10))
-  (await (open-stream-async node address protocol :timeout timeout)))
+  (with-private-request (r (open-stream-async node address protocol :timeout timeout))
+    (await r)))
 
 (defun accept-stream (node protocol &key timeout)
-  (await (accept-stream-async node protocol :timeout timeout)))
+  (with-private-request (r (accept-stream-async node protocol :timeout timeout)) (await r)))
 
 (defun stream-peer (stream)
   (check-type stream peer-stream)

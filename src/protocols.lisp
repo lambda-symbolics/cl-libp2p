@@ -11,34 +11,44 @@
        (setf (gethash #',name *protocol-names*) ,protocol))
      ',name))
 
+(defun report-protocol-error (on-error condition)
+  ;; A broken reporter must not turn a handler failure into an executor
+  ;; rejection or stop the acceptor. Report it through the warning system.
+  (handler-case (funcall on-error condition)
+    (error (cause) (warn "Protocol error reporter failed: ~A (reporting ~A)" cause condition))))
+
+(defun run-handler (stream handler on-error)
+  (handler-case
+      (cl:with-open-stream (input stream)
+        (funcall handler input (make-peer (stream-peer input))))
+    (closed () nil)
+    (error (c) (report-protocol-error on-error c))))
+
 (defun deliver-stream (stream handler executor on-error)
-  ;; The executor takes ownership on normal return. A rejected submission
-  ;; must release the stream even when the error callback exits nonlocally.
-  (let ((submitted nil))
-    (unwind-protect
-         (handler-case
+  ;; An executor either accepts the thunk or signals before running it.
+  ;; Run cleanup before reporting a rejection, even on a nonlocal exit.
+  (let ((submitted nil) (entered nil))
+    (handler-case
+        (unwind-protect
              (progn
-               (funcall executor
-                        (lambda ()
-                          (cl:with-open-stream (input stream)
-                            (handler-case
-                                (funcall handler input (make-peer (stream-peer input)))
-                              (closed () nil)
-                              (error (c) (funcall on-error c))))))
+               (funcall executor (lambda ()
+                                   (setf entered t)
+                                   (run-handler stream handler on-error)))
                (setf submitted t))
-           (error (c) (funcall on-error c)))
-      (unless submitted (close stream)))))
+          (unless (or submitted entered) (close stream)))
+      (error (c)
+        ;; An error escaping inline execution isn't an admission failure.
+        (if entered (error c) (report-protocol-error on-error c))))))
 
 (defun serve-protocol (node name handler executor on-error)
   ;; One serial acceptor per installed handler, never the node dispatcher.
   (unwind-protect
        (loop
-         (handler-case
-             (let ((stream (accept-stream node name :timeout nil)))
-               (deliver-stream stream handler executor on-error))
-           (closed () (return))
-           (busy () (sleep 0.05))
-           (error (c) (funcall on-error c) (return))))
+         (let ((stream (handler-case (accept-stream node name :timeout nil)
+                         (closed () (return))
+                         (busy () (sleep 0.05))
+                         (error (c) (report-protocol-error on-error c) (return)))))
+           (when stream (deliver-stream stream handler executor on-error))))
     (bt2:with-lock-held ((node-lock node))
       (remhash name (handlers node)))))
 

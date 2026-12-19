@@ -144,8 +144,51 @@
       (p2p:close-node client)
       (signals p2p:closed (p2p:connected-peers client)))))
 
+(defun check-private-requests ()
+  (p2p:with-node (server :listen "/ip4/127.0.0.1/tcp/0")
+    (p2p:register-protocol server "/owned")
+    ;; Unwind a real synchronous wait with no incoming stream.
+    #+sbcl
+    (signals sb-ext:timeout
+      (sb-ext:with-timeout 0.05 (p2p:accept-stream server "/owned" :timeout 3)))
+    (p2p:with-node (client)
+      (let ((saved nil))
+        (catch 'abandon
+          (p2p::with-private-request (r (p2p:accept-stream-async server "/owned"))
+            (p2p:with-open-stream (out client (p2p:node-address server) "/owned")
+              (setf saved (p2p:await r :timeout 3))
+              (throw 'abandon nil))))
+        (assert (not (open-stream-p saved)))
+        (signals p2p:closed (p2p:stream-peer saved)))
+      (p2p:with-open-stream (out client (p2p:node-address server) "/owned")
+        (p2p:with-accepted-stream (in server "/owned" :timeout 3)
+          (write-byte 7 out)
+          (assert (= 7 (read-byte in))))))))
+
+(defun check-delivery-errors ()
+  (p2p:with-node (server :listen "/ip4/127.0.0.1/tcp/0")
+    (p2p:register-protocol server "/delivery")
+    (p2p:with-node (client)
+      (dolist (mode '(:direct :queued :reject))
+        (p2p:with-open-stream (out client (p2p:node-address server) "/delivery")
+          (let ((in (p2p:accept-stream server "/delivery" :timeout 3))
+                (reports 0) (warnings 0) (queued nil))
+            (handler-bind ((warning (lambda (c) (incf warnings) (muffle-warning c))))
+              (p2p::deliver-stream
+               in (lambda (&rest args) (declare (ignore args)) (error "handler"))
+               (ecase mode
+                 (:direct #'funcall)
+                 (:queued (lambda (thunk) (setf queued thunk)))
+                 (:reject (lambda (thunk) (declare (ignore thunk)) (error "rejected"))))
+               (lambda (c) (declare (ignore c)) (incf reports) (error "reporter")))
+              (when queued (assert (open-stream-p in)) (funcall queued)))
+            (assert (= 1 reports warnings))
+            (assert (not (open-stream-p in)))))))))
+
 (defun run ()
   (check-waits)
+  (check-private-requests)
+  (check-delivery-errors)
   (check-loopback)
   (check-streams)
   (check-overflow)
