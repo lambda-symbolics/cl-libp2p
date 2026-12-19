@@ -23,14 +23,6 @@ static void *blocked_read(void *arg) {
     return NULL;
 }
 
-static void *blocked_accept(void *arg) {
-    struct waiter *w = arg;
-    do {
-        w->result = clp2p_accept(w->id, PROTO, WAIT);
-    } while (w->result == CLP2P_BUSY);
-    return NULL;
-}
-
 struct event_waiter {
     int64_t node, result;
     uint8_t bytes[CLP2P_EVENT_SIZE];
@@ -48,7 +40,7 @@ static pthread_t start_event_wait(struct event_waiter *w) {
     pthread_t thread;
     uint8_t probe[CLP2P_EVENT_SIZE];
     assert(!pthread_create(&thread, NULL, blocked_event, w));
-    // BUSY proves the worker holds the inbox lock. No peers can send notices.
+    // BUSY proves the worker holds the inbox lock. No new notices expected.
     for (unsigned i = 0; i < 1000; ++i) {
         nanosleep(&(struct timespec){0, 1000000}, NULL);
         int64_t n = clp2p_next_event(w->node, probe, sizeof(probe), 0);
@@ -78,6 +70,7 @@ static void event_wakeups(void) {
     assert(!pthread_join(thread, NULL));
     assert(w.result == CLP2P_CLOSED);
 }
+
 static int64_t completion(int64_t node, int64_t request) {
     uint8_t bytes[CLP2P_EVENT_SIZE];
     int64_t fields[3];
@@ -86,42 +79,47 @@ static int64_t completion(int64_t node, int64_t request) {
     assert(clp2p_next_event(node, bytes, sizeof(bytes)-1, 0) == CLP2P_SHORT);
     for (int i = 0; i < 4; ++i) {
         int64_t n = clp2p_next_event(node, bytes, sizeof(bytes), WAIT);
-        assert(n >= 24);
+        assert(n >= (int64_t)sizeof(fields));
         memcpy(fields, bytes, sizeof(fields));
         if (fields[0] == CLP2P_COMPLETE) {
-            assert(n == 24 && fields[1] == request);
+            assert(n == (int64_t)sizeof(fields) && fields[1] == request);
             assert(clp2p_cancel(node, request) == CLP2P_HANDLE);
             return fields[2];
         }
-        assert(n > 24 && (fields[0] == CLP2P_CONNECTED || fields[0] == CLP2P_DISCONNECTED));
+        assert(n > (int64_t)sizeof(fields));
+        assert(fields[0] == CLP2P_CONNECTED || fields[0] == CLP2P_DISCONNECTED);
     }
     assert(0);
     return -1;
 }
+
 static void exchange(void) {
     int64_t server = clp2p_node_new(SPAN("/ip4/127.0.0.1/tcp/0"));
     int64_t client = clp2p_node_new(NULL, 0);
     assert(server > 0 && client > 0 && server != client);
-    uint8_t addr[512] = {42}, peer[128], data[8];
+    uint8_t addr[CLP2P_MAX_TEXT] = {42}, peer[128], data[8];
     int64_t n = clp2p_node_address(server, NULL, 0);
     assert(n > 0 && n <= (int64_t)sizeof(addr));
     assert(clp2p_node_address(server, addr, n - 1) == CLP2P_SHORT && addr[0] == 42);
     assert(clp2p_node_address(server, addr, sizeof(addr)) == n);
     assert(clp2p_register(server, PROTO) == 0);
-    assert(clp2p_accept(server, PROTO, 0) == CLP2P_TIMEOUT);
+    int64_t poll = clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, 0);
+    assert(completion(server, poll) == CLP2P_TIMEOUT);
     int64_t pending = clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, WAIT);
     assert(pending > 0 && clp2p_cancel(server, pending) == 0);
     assert(completion(server, pending) == CLP2P_CANCELLED);
     // A valid but unrelated identity must fail before stream negotiation.
     int64_t other = clp2p_node_new(NULL, 0);
-    uint8_t wrong[512];
+    uint8_t wrong[CLP2P_MAX_TEXT];
     int64_t suffix = clp2p_node_address(other, peer, sizeof(peer));
     assert(other > 0 && suffix > 5 && suffix < n);
     memcpy(wrong, addr, n - suffix);
     memcpy(wrong + n - suffix, peer, suffix);
-    assert(clp2p_open(client, wrong, n, PROTO, WAIT) == CLP2P_IO);
+    int64_t bad = clp2p_submit(client, CLP2P_OPEN, wrong, n, PROTO, WAIT);
+    assert(completion(client, bad) == CLP2P_IO);
     assert(clp2p_close(other) == 0);
-    assert(clp2p_open(client, addr, n, SPAN("/unsupported"), WAIT) == CLP2P_UNSUPPORTED);
+    bad = clp2p_submit(client, CLP2P_OPEN, addr, n, SPAN("/unsupported"), WAIT);
+    assert(completion(client, bad) == CLP2P_UNSUPPORTED);
     int64_t a = clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, WAIT);
     int64_t b = clp2p_submit(client, CLP2P_OPEN, addr, n, PROTO, WAIT);
     memset(addr, 0, sizeof(addr)); // submission must copy inputs
@@ -144,16 +142,27 @@ static void exchange(void) {
     assert(clp2p_read(in, data, 1, WAIT) == 1 && data[0] == 'a');
     assert(clp2p_read(in, data, sizeof(data), WAIT) == 2 && !memcmp(data, "\0b", 2));
 
-    struct waiter reader = {in, 0}, poller = {server, 0};
-    pthread_t r, p;
+    struct event_waiter poller = {.node = server};
+    // The failed identity check can also produce server-side peer transitions.
+    // Drain every queued notice before waiting for shutdown on an empty inbox.
+    for (;;) {
+        int64_t notice = clp2p_next_event(server, poller.bytes, sizeof(poller.bytes), 0);
+        if (notice == CLP2P_TIMEOUT) break;
+        int64_t kind;
+        assert(notice >= (int64_t)sizeof(kind));
+        memcpy(&kind, poller.bytes, sizeof(kind));
+        assert(kind == CLP2P_CONNECTED || kind == CLP2P_DISCONNECTED);
+    }
+    assert(clp2p_submit(server, CLP2P_ACCEPT, NULL, 0, PROTO, CLP2P_FOREVER) > 0);
+    pthread_t p = start_event_wait(&poller);
+    struct waiter reader = {in, 0};
+    pthread_t r;
     assert(!pthread_create(&r, NULL, blocked_read, &reader));
-    assert(!pthread_create(&p, NULL, blocked_accept, &poller));
     // Observe both locks held before exercising concurrent write and shutdown.
     for (unsigned i = 0; ; ++i) {
         assert(i < 1000);
         nanosleep(&(struct timespec){0, 1000000}, NULL);
-        if (clp2p_read(in, data, 1, 0) == CLP2P_BUSY &&
-            clp2p_accept(server, PROTO, 0) == CLP2P_BUSY) break;
+        if (clp2p_read(in, data, 1, 0) == CLP2P_BUSY) break;
     }
     assert(clp2p_write(in, SPAN("z"), WAIT) == 1);
     assert(clp2p_read(out, data, sizeof(data), WAIT) == 1 && data[0] == 'z');

@@ -8,7 +8,8 @@
 extern "C" {
 #endif
 
-#define CLP2P_ABI_VERSION 3u
+#define CLP2P_ABI_VERSION 4u
+#define CLP2P_MAX_TEXT 512u
 #define CLP2P_FOREVER UINT32_MAX
 #define CLP2P_MAX_IO 65536u
 #define CLP2P_INVALID     (-1)
@@ -34,7 +35,8 @@ extern "C" {
  * without a caller deadline, transport and negotiation limits still apply).
  * BUSY indicates a resource limit or concurrent use of the same direction
  * or accept queue. A timed-out open can finish negotiation in the background
- * but returns no handle. A stuck negotiation (60 seconds) stops the node.
+ * but returns no handle. If negotiation stalls for 60 seconds, the watchdog
+ * disconnects only the affected connection.
  * Keep the library loaded until process exit: libp2p uses a process-wide
  * futures-timer thread even after the last node closes. */
 uint32_t clp2p_abi_version(void);
@@ -57,18 +59,14 @@ int64_t clp2p_stream_peer(int64_t stream, uint8_t *dst, size_t cap);
 int64_t clp2p_connected_peers(int64_t node, uint8_t *dst, size_t cap);
 
 /* Register before dialing. Registration is idempotent and lasts until node
- * close. Poll accept regularly: excess inbound streams can be dropped.
- * Open and connect take a full address including /p2p/<peer-id>, or just
- * /p2p/<peer-id> to reuse an established connection (IO if absent).
- * Accept and open return stream handles. */
+ * close. Submit accepts regularly: excess inbound streams can be dropped. */
 int64_t clp2p_register(int64_t node, const uint8_t *name, size_t len);
-int64_t clp2p_accept(int64_t node, const uint8_t *name, size_t len, uint32_t ms);
-int64_t clp2p_open(int64_t node, const uint8_t *addr, size_t alen,
-                   const uint8_t *name, size_t len, uint32_t ms);
 
 /* Submit a command without blocking. CONNECT takes an address, OPEN an
  * address and protocol, ACCEPT a registered protocol. Pass length zero for
- * unused spans. Return a positive node-local request ID or a status. At most
+ * unused spans. Supply a full address including /p2p/<peer-id>, or just
+ * /p2p/<peer-id> to reuse an established connection (IO if absent).
+ * Return a positive node-local request ID or a status. At most
  * 64 uncollected requests. Each gets one completion unless the node closes.
  * Cancel marks an uncollected request CANCELLED (even if already queued).
  * It cannot undo network traffic. HANDLE means collection won the race. */

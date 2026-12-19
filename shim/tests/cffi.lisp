@@ -4,7 +4,14 @@
 (in-package #:clp2p-smoke)
 
 (load-foreign-library (truename (first (uiop:command-line-arguments))))
-(assert (= 3 (foreign-funcall "clp2p_abi_version" :uint32)))
+(assert (= 4 (foreign-funcall "clp2p_abi_version" :uint32)))
+
+(defconstant +open+ 2)
+(defconstant +accept+ 3)
+(defconstant +complete+ 1)
+(defconstant +event-size+ 152)
+(defconstant +max-text+ 512)
+(defconstant +max-io+ 65536)
 
 (define-condition shim-error (error)
   ((status :initarg :status :reader status))
@@ -17,6 +24,21 @@
   `(let ((,var (checked ,form)))
      (unwind-protect (progn ,@body)
        (checked (foreign-funcall "clp2p_close" :int64 ,var :int64)))))
+
+(defun submit (node op addr size proto length)
+  (checked (foreign-funcall "clp2p_submit" :int64 node :uint32 op
+                            :pointer addr :size size :pointer proto :size length
+                            :uint32 5000 :int64)))
+
+(defun completion (node request)
+  (with-foreign-object (event :int64 (ceiling +event-size+ (foreign-type-size :int64)))
+    (loop for n = (checked (foreign-funcall "clp2p_next_event" :int64 node
+                                            :pointer event :size +event-size+
+                                            :uint32 5000 :int64))
+          do (assert (>= n (* 3 (foreign-type-size :int64))))
+          when (= +complete+ (mem-aref event :int64 0))
+            do (assert (= request (mem-aref event :int64 1)))
+               (return (mem-aref event :int64 2)))))
 
 (defun pinned-read-under-gc (from to)
   (let ((bytes (make-array 3 :element-type '(unsigned-byte 8) :initial-element 7)))
@@ -45,7 +67,7 @@
         (assert (equalp bytes #(7 42 7)))))))
 
 (defun transfer (from to)
-  (let ((size 65536))
+  (let ((size +max-io+))
     (with-foreign-objects ((input :uint8 size) (output :uint8 size))
       (dotimes (i size) (setf (mem-aref input :uint8 i) (mod i 256)))
       (loop with pos = 0 while (< pos size)
@@ -70,12 +92,13 @@
     (with-handle (server (foreign-funcall "clp2p_node_new" :string listen :size (length listen) :int64))
       (with-handle (client (foreign-funcall "clp2p_node_new" :pointer (null-pointer) :size 0 :int64))
         (checked (foreign-funcall "clp2p_register" :int64 server :pointer proto :size (length name) :int64))
-        (with-foreign-object (addr :uint8 512)
-          (let ((n (checked (foreign-funcall "clp2p_node_address" :int64 server :pointer addr :size 512 :int64))))
-            (with-handle (out (foreign-funcall "clp2p_open" :int64 client :pointer addr :size n
-                                               :pointer proto :size (length name) :uint32 5000 :int64))
-              (with-handle (in (foreign-funcall "clp2p_accept" :int64 server :pointer proto
-                                                :size (length name) :uint32 5000 :int64))
+        (with-foreign-object (addr :uint8 +max-text+)
+          (let* ((n (checked (foreign-funcall "clp2p_node_address" :int64 server
+                                              :pointer addr :size +max-text+ :int64)))
+                 (accept (submit server +accept+ (null-pointer) 0 proto (length name)))
+                 (open (submit client +open+ addr n proto (length name))))
+            (with-handle (out (completion client open))
+              (with-handle (in (completion server accept))
                 (pinned-read-under-gc out in)
                 (transfer out in)
                 (transfer in out)))))))))

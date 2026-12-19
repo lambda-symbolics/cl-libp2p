@@ -1,10 +1,21 @@
 (defpackage #:cl-libp2p.ffi
   (:use #:cl #:cffi)
   (:export #:ensure-library #:new-node #:address #:peer #:register-protocol
-           #:milliseconds #:completion-result
+           #:milliseconds #:completion-result #:+max-transfer+ #:+max-text+ #:+max-peer-id+
            #:connected-peers #:submit #:cancel #:receive #:transfer #:release))
 (in-package #:cl-libp2p.ffi)
 
+(defconstant +abi-version+ 4)
+(defconstant +max-transfer+ 65536)
+(defconstant +max-text+ 512)
+(defconstant +max-peer-id+ 128)
+(defconstant +max-peers+ 32)
+(defconstant +header-bytes+ (* 3 8))
+(defconstant +event-bytes+ (+ +header-bytes+ +max-peer-id+))
+(defconstant +event-words+ (ceiling +event-bytes+ 8))
+
+(defcenum operation (:connect 1) (:open 2) (:accept 3))
+(defcenum event-kind (:complete 1) (:connected 2) (:disconnected 3) (:overflow 4))
 (defcfun "clp2p_abi_version" :uint32)
 (defcfun "clp2p_node_new" :int64 (addr :pointer) (len :size))
 (defcfun "clp2p_node_address" :int64 (node :int64) (dst :pointer) (cap :size))
@@ -53,14 +64,14 @@ failure here: the caller may still own the node lock."
                                     #-darwin "result/lib/libclp2p.so")))
              (library (load-foreign-library (truename file)))
              (version (clp2p-abi-version)))
-        (unless (= version 3)
-          (error "Expected clp2p ABI 3, got ~D from ~A" version file))
+        (unless (= version +abi-version+)
+          (error "Expected clp2p ABI ~D, got ~D from ~A" +abi-version+ version file))
         (setf *library* library)))))
 
 ;; The supported multiaddresses and protocol identifiers are ASCII. Never
 ;; derive the extent of an encoded buffer from a Unicode character count.
 (defun valid-text-p (text)
-  (and (stringp text) (<= (length text) 512)
+  (and (stringp text) (<= (length text) +max-text+)
        (every (lambda (c) (< 0 (char-code c) 128)) text)))
 
 (defun new-node (address)
@@ -79,11 +90,11 @@ failure here: the caller may still own the node lock."
   (if (and (valid-text-p address) (valid-text-p name))
       (with-foreign-string ((addr alen) address :encoding :ascii)
         (with-foreign-string ((proto plen) name :encoding :ascii)
-          (decode (clp2p-submit node (ecase operation (:connect 1) (:open 2) (:accept 3))
+          (decode (clp2p-submit node (foreign-enum-value 'operation operation)
                                 addr (1- alen) proto (1- plen) ms))))
       :invalid))
 
-(defun read-text (fn handle &optional (capacity 512))
+(defun read-text (fn handle &optional (capacity +max-text+))
   (with-foreign-object (ptr :uint8 capacity)
     (let ((n (funcall fn handle ptr capacity)))
       (cond ((minusp n) (decode n))
@@ -92,7 +103,8 @@ failure here: the caller may still own the node lock."
 
 (defun address (handle) (read-text #'clp2p-node-address handle))
 (defun peer (handle) (read-text #'clp2p-stream-peer handle))
-(defun connected-peers (handle) (read-text #'clp2p-connected-peers handle (* 32 129)))
+(defun connected-peers (handle)
+  (read-text #'clp2p-connected-peers handle (* +max-peers+ (1+ +max-peer-id+))))
 
 (defun completion-result (operation result)
   "Check the payload against the original request before creating a stream."
@@ -102,32 +114,33 @@ failure here: the caller may still own the node lock."
         (t :invalid-completion)))
 
 (defun decode-event (kind id result peer)
-  (case kind
-    (1 (when (and (plusp id) (null peer))
-         (return-from decode-event (values :complete id (decode result)))))
-    ((2 3 4)
-     (when (and (zerop id) (zerop result) (if (= kind 4) (null peer) peer))
-       (return-from decode-event
-         (values (ecase kind (2 :connected) (3 :disconnected) (4 :overflow)) nil nil peer)))))
+  (let ((event (foreign-enum-keyword 'event-kind kind :errorp nil)))
+    (case event
+      (:complete
+       (when (and (plusp id) (null peer))
+         (return-from decode-event (values event id (decode result)))))
+      ((:connected :disconnected :overflow)
+       (when (and (zerop id) (zerop result) (if (eq event :overflow) (null peer) peer))
+         (return-from decode-event (values event nil nil peer))))))
   (values :failure nil :invalid-event))
 
 (defun receive (node)
   ;; Native int64 fields followed by at most 128 peer ID bytes.
-  (with-foreign-object (ptr :int64 19)
-    (let ((n (clp2p-next-event node ptr 152 +forever+)))
+  (with-foreign-object (ptr :int64 +event-words+)
+    (let ((n (clp2p-next-event node ptr +event-bytes+ +forever+)))
       (cond ((minusp n) (values :failure nil (decode n)))
-            ((not (<= 24 n 152)) (values :failure nil :invalid-event))
+            ((not (<= +header-bytes+ n +event-bytes+)) (values :failure nil :invalid-event))
             (t (decode-event (mem-aref ptr :int64 0)
                              (mem-aref ptr :int64 1)
                              (mem-aref ptr :int64 2)
-                             (when (> n 24)
-                               (foreign-string-to-lisp (inc-pointer ptr 24)
-                                                       :count (- n 24) :encoding :ascii))))))))
+                             (when (> n +header-bytes+)
+                               (foreign-string-to-lisp (inc-pointer ptr +header-bytes+)
+                                                       :count (- n +header-bytes+) :encoding :ascii))))))))
 
 (defun transfer (handle direction bytes start end ms)
   (check-type bytes (simple-array (unsigned-byte 8) (*)))
   (unless (and (integerp start) (integerp end) (<= 0 start end (length bytes))
-               (<= (- end start) 65536))
+               (<= (- end start) +max-transfer+))
     (return-from transfer :invalid))
   (let ((fn (ecase direction (:read #'clp2p-read) (:write #'clp2p-write))))
     (decode (if (= start end)

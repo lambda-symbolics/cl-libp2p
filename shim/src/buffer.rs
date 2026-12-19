@@ -2,6 +2,7 @@
 use crate::{Error, Result};
 
 pub const MAX: usize = 65536;
+pub const MAX_TEXT: usize = 512;
 
 fn check(ptr: *const u8, len: usize, max: usize) -> Result<()> {
     if len > max.min(MAX) || (len != 0 && ptr.is_null()) || ptr.addr().checked_add(len).is_none() {
@@ -27,7 +28,7 @@ pub unsafe fn copy(ptr: *const u8, len: usize, max: usize) -> Result<Vec<u8>> {
 /// Same input contract as `copy`, with a 512-byte limit.
 pub unsafe fn text(ptr: *const u8, len: usize) -> Result<String> {
     // SAFETY: the caller guarantees the input contract of copy.
-    let bytes = unsafe { copy(ptr, len, 512) }?;
+    let bytes = unsafe { copy(ptr, len, MAX_TEXT) }?;
     String::from_utf8(bytes).map_err(|_| Error::Invalid)
 }
 

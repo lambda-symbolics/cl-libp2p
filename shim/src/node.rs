@@ -5,12 +5,13 @@ use crate::{Error, Result, events::Events};
 use futures::{
     AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{ReadHalf, WriteHalf},
+    stream::FuturesUnordered,
 };
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, connection_limits,
     multiaddr::Protocol,
     noise,
-    swarm::{NetworkBehaviour, Stream, SwarmEvent},
+    swarm::{ConnectionId, NetworkBehaviour, Stream, SwarmEvent},
     tcp, yamux,
 };
 use libp2p_stream::{Behaviour, Control, IncomingStreams, OpenStreamError};
@@ -28,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 static NODES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(16)));
 const CONNECT: Duration = Duration::from_secs(10);
+const NEGOTIATION: Duration = Duration::from_secs(60);
+const STREAM_SLOTS: usize = 64;
 const PER_PEER: usize = 8;
 const MAX_DIALS: u32 = 4;
 // libp2p-stream 0.5.0-alpha retains a sender per established connection
@@ -109,60 +112,148 @@ struct Dial {
     reply: oneshot::Sender<Result<()>>,
 }
 
-// Track results by connection ID: unrelated inbound connections and failed
-// concurrent attempts must never satisfy a caller's authentication check.
+struct Open {
+    peer: PeerId,
+    protocol: StreamProtocol,
+    slot: OwnedSemaphorePermit,
+    reply: oneshot::Sender<Result<PendingStream>>,
+}
+
+impl Open {
+    async fn negotiate(self, mut control: Control, limit: Duration) -> Option<PeerId> {
+        let Self {
+            peer,
+            protocol,
+            slot,
+            reply,
+        } = self;
+        let result = timeout(limit, control.open_stream(peer, protocol)).await;
+        let stalled = result.is_err();
+        let _ = reply.send(match result {
+            Ok(Ok(stream)) => Ok(PendingStream(peer, stream, slot)),
+            Ok(Err(OpenStreamError::UnsupportedProtocol(_))) => Err(Error::Unsupported),
+            Ok(Err(OpenStreamError::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(Error::Timeout)
+            }
+            Ok(Err(_)) => Err(Error::Io),
+            Err(_) => Err(Error::Timeout),
+        });
+        stalled.then_some(peer)
+    }
+}
+
+#[derive(Default)]
+struct Dials(HashMap<ConnectionId, Dial>);
+
+impl Dials {
+    fn full(&mut self) -> bool {
+        self.0.retain(|_, dial| !dial.reply.is_closed());
+        self.0.len() >= MAX_DIALS as usize
+    }
+
+    // A simultaneous inbound connection may have won the race. Check the
+    // original authenticated destination, never an unrelated event's peer.
+    fn finish(&mut self, id: ConnectionId, connected: impl FnOnce(&PeerId) -> bool) {
+        if let Some(dial) = self.0.remove(&id) {
+            let _ = dial
+                .reply
+                .send(connected(&dial.peer).then_some(()).ok_or(Error::Io));
+        }
+    }
+}
+
+// Only the first connection and the last disconnect change peer visibility.
+fn transition(peer: PeerId, established: bool, count: u32) -> Option<Notice> {
+    match (established, count) {
+        (true, 1) => Some(Notice::Connected(peer)),
+        (false, 0) => Some(Notice::Disconnected(peer)),
+        _ => None,
+    }
+}
 async fn drive(
     mut swarm: Swarm<Network>,
     mut commands: mpsc::Receiver<Dial>,
+    mut opens: mpsc::Receiver<Open>,
     notices: mpsc::Sender<Notice>,
     peers: Arc<Mutex<Vec<PeerId>>>,
     stop: CancellationToken,
 ) {
     let _guard = stop.clone().drop_guard();
-    let mut pending = HashMap::new();
+    let mut pending = Dials::default();
+    let mut active = HashMap::new();
+    let mut negotiating = FuturesUnordered::new();
     let mut connections = 0;
     loop {
         tokio::select! {
             _ = stop.cancelled() => return,
+            request = opens.recv() => {
+                let Some(open) = request else { return };
+                if open.reply.is_closed() { continue; }
+                let Some(&id) = active.get(&open.peer) else {
+                    let _ = open.reply.send(Err(Error::Io));
+                    continue;
+                };
+                // First poll before advancing the swarm: libp2p-stream otherwise
+                // creates a pending dial queue if this connection disappears.
+                let control = swarm.behaviour().streams.new_control();
+                let mut task = Box::pin(async move {
+                    (id, open.negotiate(control, NEGOTIATION).await)
+                });
+                if futures::poll!(&mut task).is_pending() {
+                    negotiating.push(task);
+                }
+            }
+            Some((id, stalled)) = negotiating.next(), if !negotiating.is_empty() => {
+                // A late watchdog must not close a replacement connection.
+                if let Some(peer) = stalled && active.get(&peer) == Some(&id) {
+                    active.remove(&peer);
+                    swarm.close_connection(id);
+                }
+            }
             command = commands.recv() => {
-                let Some(Dial { peer, address, reply }) = command else { return };
-                if reply.is_closed() { continue; }
-                if swarm.is_connected(&peer) {
-                    let _ = reply.send(Ok(()));
+                let Some(dial) = command else { return };
+                if dial.reply.is_closed() { continue; }
+                if swarm.is_connected(&dial.peer) {
+                    let _ = dial.reply.send(Ok(()));
                     continue;
                 }
-                if address.is_empty() {
-                    let _ = reply.send(Err(Error::Io));
+                if dial.address.is_empty() {
+                    let _ = dial.reply.send(Err(Error::Io));
                     continue;
                 }
-                if pending.len() >= MAX_DIALS as usize {
-                    let _ = reply.send(Err(Error::Busy));
+                if pending.full() {
+                    let _ = dial.reply.send(Err(Error::Busy));
                     continue;
                 }
-                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
-                    .addresses(vec![address]).build();
+                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(dial.peer)
+                    .addresses(vec![dial.address.clone()]).build();
                 let id = opts.connection_id();
-                if swarm.dial(opts).is_ok() { pending.insert(id, reply); }
-                else { let _ = reply.send(Err(Error::Io)); }
+                if swarm.dial(opts).is_ok() { pending.0.insert(id, dial); }
+                else { let _ = dial.reply.send(Err(Error::Io)); }
             }
             event = swarm.select_next_some() => match event {
-                SwarmEvent::ConnectionEstablished { connection_id, peer_id, .. } => {
+                SwarmEvent::ConnectionEstablished { connection_id, peer_id, num_established, .. } => {
                     connections += 1;
                     if connections > CONNECTION_BUDGET { return; }
-                    let Ok(mut snapshot) = peers.lock() else { return };
-                    snapshot.push(peer_id);
-                    drop(snapshot);
-                    notify(&notices, Notice::Connected(peer_id));
-                    if let Some(reply) = pending.remove(&connection_id) { let _ = reply.send(Ok(())); }
+                    active.insert(peer_id, connection_id);
+                    if let Some(notice) = transition(peer_id, true, num_established.get()) {
+                        let Ok(mut snapshot) = peers.lock() else { return };
+                        snapshot.push(peer_id);
+                        drop(snapshot);
+                        notify(&notices, notice);
+                    }
+                    pending.finish(connection_id, |peer| *peer == peer_id);
                 }
-                SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
+                    let Some(notice) = transition(peer_id, false, num_established) else { continue };
+                    active.remove(&peer_id);
                     let Ok(mut snapshot) = peers.lock() else { return };
                     snapshot.retain(|p| *p != peer_id);
                     drop(snapshot);
-                    notify(&notices, Notice::Disconnected(peer_id));
+                    notify(&notices, notice);
                 }
                 SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
-                    if let Some(reply) = pending.remove(&connection_id) { let _ = reply.send(Err(Error::Io)); }
+                    pending.finish(connection_id, |peer| swarm.is_connected(peer));
                 }
                 SwarmEvent::ListenerClosed { .. } => return,
                 _ => {}
@@ -206,6 +297,7 @@ pub struct Node {
     pub events: Events,
     peers: Arc<Mutex<Vec<PeerId>>>,
     dial: mpsc::Sender<Dial>,
+    opens: mpsc::Sender<Open>,
     control: Control,
     incoming: Mutex<HashMap<StreamProtocol, Incoming>>,
     slots: Arc<Semaphore>,
@@ -250,12 +342,14 @@ impl Node {
         })?;
         let control = swarm.behaviour().streams.new_control();
         let (dial, commands) = mpsc::channel(8);
+        let (opens, requests) = mpsc::channel(STREAM_SLOTS);
         let stop = CancellationToken::new();
         let (events, notices) = Events::new();
         let peers = Arc::default();
         runtime.spawn(drive(
             swarm,
             commands,
+            requests,
             notices,
             Arc::clone(&peers),
             stop.clone(),
@@ -267,9 +361,10 @@ impl Node {
             peers,
             runtime,
             dial,
+            opens,
             control,
             incoming: Mutex::default(),
-            slots: Arc::new(Semaphore::new(64)),
+            slots: Arc::new(Semaphore::new(STREAM_SLOTS)),
             _permit: permit,
         })
     }
@@ -353,21 +448,6 @@ impl Node {
         })
     }
 
-    pub fn accept(self: &Arc<Self>, protocol: StreamProtocol, ms: u32) -> Result<Channel> {
-        let pending = self.wait(&self.stop, ms, self.accepting(protocol)?)?;
-        Ok(pending.attach(self))
-    }
-
-    pub fn open(
-        self: &Arc<Self>,
-        remote: &str,
-        protocol: StreamProtocol,
-        ms: u32,
-    ) -> Result<Channel> {
-        let pending = self.wait(&self.stop, ms, self.opening(remote, protocol)?)?;
-        Ok(pending.attach(self))
-    }
-
     pub fn connecting(&self, remote: &str) -> Result<impl Future<Output = Result<PeerId>> + use<>> {
         let (peer, address) = destination(remote)?;
         let dial = self.dial.clone();
@@ -391,29 +471,21 @@ impl Node {
     ) -> Result<impl Future<Output = Result<PendingStream>> + use<>> {
         let connected = self.connecting(remote)?;
         let slot = self.slot()?;
-        let mut control = self.control.clone();
-        let stop = self.stop.clone();
+        let opens = self.opens.clone();
         Ok(async move {
             let peer = connected.await?;
-            // Dropping open_stream after enqueue does not retract the request.
-            // Keep its slot until negotiation finishes, even on caller timeout.
-            tokio::spawn(async move {
-                let guard = stop.drop_guard();
-                // A stuck internal queue must not retain permits forever. If it
-                // stops progressing, invalidate the node rather than orphan work.
-                let result = timeout(Duration::from_secs(60), control.open_stream(peer, protocol))
-                    .await
-                    .map_err(|_| Error::Timeout)?;
-                guard.disarm();
-                result
-                    .map(|s| PendingStream(peer, s, slot))
-                    .map_err(|e| match e {
-                        OpenStreamError::UnsupportedProtocol(_) => Error::Unsupported,
-                        _ => Error::Io,
-                    })
-            })
-            .await
-            .map_err(|_| Error::Panic)?
+            let (reply, result) = oneshot::channel();
+            // Once queued, the driver owns the permit through negotiation,
+            // even if the request times out or is cancelled by the caller.
+            opens
+                .try_send(Open {
+                    peer,
+                    protocol,
+                    slot,
+                    reply,
+                })
+                .map_err(|_| Error::Closed)?;
+            result.await.map_err(|_| Error::Closed)?
         })
     }
 }
@@ -463,14 +535,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stalled_negotiation_returns_its_slot_and_identifies_only_its_peer() {
+        let node = Node::new("").unwrap();
+        let peer = destination(&node.address).unwrap().0;
+        let (reply, result) = oneshot::channel();
+        let open = Open {
+            peer,
+            protocol: protocol("/stall").unwrap(),
+            slot: node.slot().unwrap(),
+            reply,
+        };
+        // Never poll this behaviour: its open cannot complete before the watchdog.
+        let stalled = Behaviour::new();
+        let target = node
+            .runtime
+            .block_on(open.negotiate(stalled.new_control(), Duration::ZERO));
+        assert_eq!(target, Some(peer));
+        assert_eq!(result.blocking_recv().unwrap().err(), Some(Error::Timeout));
+        assert_eq!(node.slots.available_permits(), STREAM_SLOTS);
+        assert!(!node.stop.is_cancelled());
+    }
+
+    #[test]
+    fn simultaneous_connections_publish_only_peer_transitions() {
+        let peer = PeerId::random();
+        assert!(matches!(transition(peer, true, 1), Some(Notice::Connected(p)) if p == peer));
+        assert!(transition(peer, true, 2).is_none());
+        assert!(transition(peer, false, 1).is_none());
+        assert!(matches!(transition(peer, false, 0), Some(Notice::Disconnected(p)) if p == peer));
+    }
+
+    #[test]
+    fn prune_abandoned_dials_and_match_inbound_winner_by_identity() {
+        let mut pending = Dials::default();
+        let mut callers = Vec::new();
+        for i in 0..MAX_DIALS {
+            let id = ConnectionId::new_unchecked(i as usize);
+            let peer = PeerId::random();
+            let (reply, result) = oneshot::channel();
+            pending.0.insert(
+                id,
+                Dial {
+                    peer,
+                    address: Multiaddr::empty(),
+                    reply,
+                },
+            );
+            callers.push((id, peer, result));
+        }
+        assert!(pending.full());
+        drop(callers.pop());
+        assert!(!pending.full());
+        let inbound = callers[0].1;
+        for (id, peer, result) in callers {
+            pending.finish(id, |p| *p == inbound);
+            let expected = if peer == inbound {
+                Ok(())
+            } else {
+                Err(Error::Io)
+            };
+            assert_eq!(result.blocking_recv().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn full_dial_queue_applies_backpressure() {
         let mut node = Node::new("").unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         // Keep the worker's original sender alive. The test queue has no consumer.
         let _worker = std::mem::replace(&mut node.dial, tx);
-        let node = Arc::new(node);
         let dest = format!("/ip4/127.0.0.1/tcp/1{}", node.address);
-        let open = || node.open(&dest, protocol("/test").unwrap(), 0).err();
+        let open = || {
+            node.wait(&node.stop, 0, node.connecting(&dest).unwrap())
+                .err()
+        };
         assert_eq!(open(), Some(Error::Timeout));
         assert_eq!(open(), Some(Error::Busy));
         assert!(rx.try_recv().unwrap().reply.is_closed());

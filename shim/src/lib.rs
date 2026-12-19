@@ -6,6 +6,9 @@ mod events;
 mod handles;
 mod node;
 
+pub use buffer::MAX_TEXT;
+pub use events::{ACCEPT, CONNECT, OPEN};
+
 #[derive(Debug, PartialEq)]
 #[repr(i64)]
 enum Error {
@@ -40,7 +43,7 @@ fn boundary(id: i64, op: impl FnOnce() -> Result<i64> + std::panic::UnwindSafe) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clp2p_abi_version() -> u32 {
-    3
+    4
 }
 
 /// # Safety
@@ -89,38 +92,6 @@ pub unsafe extern "C" fn clp2p_register(id: i64, name: *const u8, len: usize) ->
 }
 
 /// # Safety
-/// `name` must supply `len` readable bytes as specified in clp2p.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn clp2p_accept(id: i64, name: *const u8, len: usize, ms: u32) -> i64 {
-    boundary(id, || {
-        // SAFETY: caller provides a readable protocol name for this call.
-        let name = unsafe { buffer::text(name, len) }?;
-        let stream = handles::node(id)?.accept(node::protocol(&name)?, ms)?;
-        handles::add_stream(id, stream)
-    })
-}
-
-/// # Safety
-/// `addr` and `name` must supply `alen` and `len` readable bytes respectively
-/// as specified in clp2p.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn clp2p_open(
-    id: i64,
-    addr: *const u8,
-    alen: usize,
-    name: *const u8,
-    len: usize,
-    ms: u32,
-) -> i64 {
-    boundary(id, || {
-        // SAFETY: caller supplies both readable spans. Only copies reach Tokio.
-        let (addr, name) = unsafe { (buffer::text(addr, alen)?, buffer::text(name, len)?) };
-        let stream = handles::node(id)?.open(&addr, node::protocol(&name)?, ms)?;
-        handles::add_stream(id, stream)
-    })
-}
-
-/// # Safety
 /// `addr` and `name` must be readable for `alen` and `len` per clp2p.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clp2p_submit(
@@ -157,6 +128,7 @@ pub unsafe extern "C" fn clp2p_next_event(id: i64, dst: *mut u8, cap: usize, ms:
         unsafe { buffer::output(dst, cap, || node.next_event(id, ms)) }
     })
 }
+
 /// # Safety
 /// `dst` must supply `cap` exclusive writable bytes as specified in clp2p.h.
 #[unsafe(no_mangle)]

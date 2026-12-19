@@ -1,18 +1,37 @@
 (in-package #:cl-libp2p)
 
+(defstruct (multiaddress (:constructor %address (text)))
+  (text "" :type string :read-only t))
+
+(defstruct (peer (:constructor %peer (id address)) (:conc-name %peer-))
+  (id "" :type string :read-only t)
+  (address nil :type (or null multiaddress) :read-only t))
+
+(defun address-string (address)
+  (etypecase address
+    (string address)
+    (multiaddress (copy-seq (multiaddress-text address)))
+    (peer (if (%peer-address address)
+              (address-string (%peer-address address))
+              (concatenate 'string "/p2p/" (%peer-id address))))))
+
+(defun node-address (node)
+  (address-string (local-peer node)))
+
 (defun multiaddress (text)
   "Wrap an address for listening or dialing. Rust validates it on use."
   (check-type text string)
-  (unless (and (<= 2 (length text) 512) (char= (char text 0) #\/))
+  (unless (and (<= 2 (length text) ffi:+max-text+) (char= (char text 0) #\/))
     (checked :invalid :multiaddress))
   (%address (copy-seq text)))
 
 (defun make-peer (source)
   "Describe a peer by node, address ending in /p2p/ID or bare peer ID."
-  (let* ((text (if (typep source 'node) (node-address source) (address-string source)))
+  (when (typep source 'node) (return-from make-peer (local-peer source)))
+  (let* ((text (address-string source))
          (suffix (search "/p2p/" text :from-end t))
          (id (subseq text (if suffix (+ suffix 5) 0))))
-    (unless (and (<= 1 (length id) 128) (not (find #\/ id)))
+    (unless (and (<= 1 (length id) ffi:+max-peer-id+) (not (find #\/ id)))
       (checked :invalid :make-peer))
     (%peer id (when (and suffix (plusp suffix)) (multiaddress text)))))
 
@@ -20,9 +39,9 @@
   "Return the peer ID string of a node, peer, peer event or stream."
   (etypecase object
     (peer (copy-seq (%peer-id object)))
-    (peer-event (peer object))
+    (peer-event (peer-id (peer object)))
     (peer-stream (stream-peer object))
-    ((or node multiaddress) (%peer-id (make-peer object)))))
+    ((or node multiaddress) (peer-id (make-peer object)))))
 
 (defun addresses (object)
   "Return known listening multiaddresses, including the peer ID."

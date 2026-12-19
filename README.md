@@ -20,7 +20,7 @@ nix develop -c sbcl
 ```
 
 For a separate installation, set `CLP2P_LIBRARY` to the absolute path of
-libclp2p (ABI v3) before creating the first node. The default is `result/lib`.
+libclp2p (ABI v4) before creating the first node. The default is `result/lib`.
 
 Define a one-byte echo protocol and call it over a binary Gray stream:
 
@@ -53,7 +53,10 @@ return or error. Pass `:on-error` a function of one condition to replace
 the default warning. If the callback itself fails, expect a warning rather
 than another callback. Closing the node interrupts accepts and stream I/O.
 After redefining a protocol, use the new function for future registrations.
-Existing acceptors keep their installed handler.
+Existing acceptors keep their installed handler. After transient accept errors,
+they retry with a short, interruptible delay. On external node close, wait for
+the dispatcher and serial acceptors to exit before shutting down the executor.
+Inline handlers should return promptly on shutdown.
 
 For concurrent handling, pass `:executor` a function that schedules a
 zero-argument thunk exactly once or signals an error on rejection. With
@@ -73,9 +76,9 @@ Check `p2p:request-ready-p` or call `p2p:await` for the result: `t` for
 connect, a `p2p:peer-stream` for open or accept. Multiple waiters share the
 same result and stream.
 
-If a blocking call unwinds before returning, its private request is cancelled
-and any unclaimed stream is closed. With `-async`, you own the request even
-if you interrupt a call to `await`.
+If a blocking call unwinds before returning, cancellation is best effort.
+The dispatcher releases late streams without delaying unwinding. With
+`-async`, you own the request even if you interrupt a call to `await`.
 
 - Specify timeouts in seconds or `nil` for no caller deadline. Accepts default
   to `nil`, connects, opens and octet transfers to 10 seconds. Transport
@@ -84,6 +87,7 @@ if you interrupt a call to `await`.
 - Call `p2p:cancel` to request cancellation. If it returns true, expect
   `p2p:cancelled` on completion. If completion won, collect the result
   and close any unwanted stream. A dial or negotiation can finish remotely.
+  After 60 seconds of stalled negotiation, only the affected connection closes.
 - Handle `p2p:busy` by reducing concurrency. Each node supports up to
   64 uncollected native requests and one pending accept per protocol.
 - Use `p2p:close-stream` when finished. Use `p2p:with-node` or explicitly
@@ -112,8 +116,8 @@ Exit with `return`, node closure or an optional per-event `:timeout`.
 Use `p2p:connected-peers` for a fresh snapshot independent of the queue.
 
 Call `(p2p:next-event node)` to consume one notice, or pass `:timeout 0`
-to poll. A timed wait returns `nil` on expiry. Use `p2p:peer` on
-`p2p:peer-connected` and `p2p:peer-disconnected` events. Treat
+to poll. A timed wait returns `nil` on expiry. Use `p2p:peer` to obtain a peer
+object from connection events, or `p2p:peer-id` for its ID string. Treat
 `p2p:event-overflow` as a gap in history. Slow consumers can lose notices
 from the bounded queues, independently of request completions.
 

@@ -15,6 +15,14 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub const CONNECT: u32 = 1;
+pub const OPEN: u32 = 2;
+pub const ACCEPT: u32 = 3;
+
+const COMPLETE: i64 = 1;
+const CONNECTED: i64 = 2;
+const DISCONNECTED: i64 = 3;
+const OVERFLOW: i64 = 4;
 pub const EVENT_SIZE: usize = 152;
 const LIMIT: usize = 64;
 type Completion = (i64, Result<Option<PendingStream>>);
@@ -58,14 +66,14 @@ impl Events {
 impl Node {
     pub fn submit(&self, op: u32, addr: &str, name: &str, ms: u32) -> Result<i64> {
         match op {
-            1 if name.is_empty() => {
+            CONNECT if name.is_empty() => {
                 self.schedule(ms, self.connecting(addr)?.map(|r| r.map(|_| None)))
             }
-            2 => self.schedule(
+            OPEN => self.schedule(
                 ms,
                 self.opening(addr, protocol(name)?)?.map(|r| r.map(Some)),
             ),
-            3 if addr.is_empty() => {
+            ACCEPT if addr.is_empty() => {
                 self.schedule(ms, self.accepting(protocol(name)?)?.map(|r| r.map(Some)))
             }
             _ => Err(Error::Invalid),
@@ -110,6 +118,30 @@ impl Node {
         Ok(id)
     }
 
+    fn collect(self: &Arc<Self>, owner: i64, (id, result): Completion) -> Result<i64> {
+        let token = self
+            .events
+            .requests
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .pending
+            .remove(&id)
+            .ok_or(Error::Handle)?;
+        // Shutdown also cancels every child token, even after dequeue.
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        if token.is_cancelled() {
+            return Ok(Error::Cancelled as i64);
+        }
+        Ok(result
+            .and_then(|stream| match stream {
+                Some(s) => handles::add_stream(owner, s.attach(self)),
+                None => Ok(0),
+            })
+            .unwrap_or_else(|e| e as i64))
+    }
+
     pub fn next_event(self: &Arc<Self>, owner: i64, ms: u32) -> Result<Vec<u8>> {
         let mut inbox = self.events.inbox.try_lock().map_err(|_| Error::Busy)?;
         let Inbox { replies, notices } = &mut *inbox;
@@ -117,23 +149,13 @@ impl Node {
             self.wait(&self.stop, ms, async {
                 tokio::select! {
                     reply = replies.recv() => {
-                        let (id, result) = reply.ok_or(Error::Closed)?;
-                        let token = self.events.requests.lock().map_err(|_| Error::Closed)?
-                            .pending.remove(&id).ok_or(Error::Handle)?;
-                        let status = if token.is_cancelled() {
-                            Error::Cancelled as i64
-                        } else {
-                            result.and_then(|stream| match stream {
-                                Some(s) => handles::add_stream(owner, s.attach(self)),
-                                None => Ok(0),
-                            }).unwrap_or_else(|e| e as i64)
-                        };
-                        Ok((1, id, status, None))
+                        let reply = reply.ok_or(Error::Closed)?;
+                        Ok((COMPLETE, reply.0, self.collect(owner, reply)?, None))
                     }
                     notice = notices.recv() => match notice.ok_or(Error::Closed)? {
-                        Notice::Connected(peer) => Ok((2, 0, 0, Some(peer))),
-                        Notice::Disconnected(peer) => Ok((3, 0, 0, Some(peer))),
-                        Notice::Overflow => Ok((4, 0, 0, None)),
+                        Notice::Connected(peer) => Ok((CONNECTED, 0, 0, Some(peer))),
+                        Notice::Disconnected(peer) => Ok((DISCONNECTED, 0, 0, Some(peer))),
+                        Notice::Overflow => Ok((OVERFLOW, 0, 0, None)),
                     }
                 }
             })?;
@@ -151,6 +173,21 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_after_dequeue_takes_priority_over_child_cancellation() {
+        let node = Arc::new(Node::new("").unwrap());
+        let id = node.schedule(1000, async { Ok(None) }).unwrap();
+        let mut inbox = node.events.inbox.lock().unwrap();
+        let reply = node
+            .wait(&node.stop, 5000, async {
+                inbox.replies.recv().await.ok_or(Error::Closed)
+            })
+            .unwrap();
+        assert_eq!(reply.0, id);
+        node.stop.cancel();
+        assert_eq!(node.collect(0, reply), Err(Error::Closed));
+    }
 
     #[test]
     fn full_reply_queue_backpressures_until_collection() {

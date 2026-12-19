@@ -35,32 +35,44 @@
     (error (c) (report-protocol-error on-error c))))
 
 (defun deliver-stream (stream handler executor on-error)
-  ;; An executor either accepts the thunk or signals before running it.
-  ;; Run cleanup before reporting a rejection, even on a nonlocal exit.
-  (let ((submitted nil) (entered nil))
-    (handler-case
-        (unwind-protect
-             (progn
-               (funcall executor (lambda ()
-                                   (setf entered t)
-                                   (run-handler stream handler on-error)))
-               (setf submitted t))
-          (unless (or submitted entered) (close stream)))
-      (error (c)
-        ;; An error escaping inline execution isn't an admission failure.
-        (if entered (error c) (report-protocol-error on-error c))))))
+  ;; Either the worker or rejection cleanup takes ownership, even if an
+  ;; executor signals after starting the thunk on another thread.
+  (let ((lock (bt2:make-lock)) (pending stream) (submitted nil))
+    (flet ((claim () (bt2:with-lock-held (lock) (shiftf pending nil))))
+      (handler-case
+          (unwind-protect
+               (progn
+                 (funcall executor (lambda ()
+                                     (let ((input (claim)))
+                                       (when input (run-handler input handler on-error)))))
+                 (setf submitted t))
+            (unless submitted
+              (let ((input (claim))) (when input (close input)))))
+        (error (c) (report-protocol-error on-error c))))))
 
 (defun serve-protocol (node name handler executor on-error)
   ;; One serial acceptor per installed handler, never the node dispatcher.
-  (unwind-protect
-       (loop
-         (let ((stream (handler-case (accept-stream node name :timeout nil)
-                         (closed () (return))
-                         (busy () (sleep 0.05))
-                         (error (c) (report-protocol-error on-error c) (return)))))
-           (when stream (deliver-stream stream handler executor on-error))))
-    (bt2:with-lock-held ((node-lock node))
-      (remhash name (handlers node)))))
+  (loop
+    (let ((stream (handler-case (accept-stream node name :timeout nil)
+                    (closed () (return))
+                    (busy () nil)
+                    (error (c) (report-protocol-error on-error c) nil))))
+      (cond (stream (deliver-stream stream handler executor on-error))
+            ((wait-for node (stopping node) 0.05 (lambda () (failure node)))
+             (return))))))
+
+(defun start-acceptor (node name handler executor on-error)
+  ;; Close takes the same lock before snapshotting threads to join. Keep
+  ;; even exited threads until then, and signal errors outside both locks.
+  (bt2:with-lock-held ((registration-lock node))
+    (or (bt2:with-lock-held ((node-lock node)) (failure node))
+        (when (gethash name (handlers node)) :busy)
+        (progn
+          (setf (gethash name (handlers node))
+                (bt2:make-thread
+                 (lambda () (serve-protocol node name handler executor on-error))
+                 :name (format nil "libp2p ~A" name)))
+          nil))))
 
 (defun register-protocol (node protocol &key handler (executor #'funcall)
                                           (on-error (lambda (c) (warn "Protocol error: ~A" c))))
@@ -76,13 +88,5 @@ EXECUTOR accepts a zero-argument thunk and must run it once or signal rejection.
   (check-type handler (or null function))
   (let ((name (copy-seq (register-name node protocol))))
     (when handler
-      (check-result
-       (bt2:with-lock-held ((node-lock node))
-         (cond ((failure node))
-               ((gethash name (handlers node)) :busy)
-               (t (setf (gethash name (handlers node))
-                        (bt2:make-thread
-                         (lambda () (serve-protocol node name handler executor on-error))
-                         :name (format nil "libp2p ~A" name))))))
-       :register-protocol))
+      (checked (start-acceptor node name handler executor on-error) :register-protocol))
     protocol))

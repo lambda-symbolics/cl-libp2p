@@ -1,5 +1,27 @@
 (in-package #:cl-libp2p)
 
+(defclass peer-stream (gray:fundamental-binary-input-stream gray:fundamental-binary-output-stream)
+  ((handle :initarg :handle :reader handle)
+   (node :initarg :node :reader stream-node)))
+
+(defun stream-peer (stream)
+  (check-type stream peer-stream)
+  (checked (ffi:peer (handle stream)) :stream-peer))
+
+(defun close-stream (stream)
+  (check-type stream peer-stream)
+  (close stream))
+
+(defun read-octets (stream bytes &key (start 0) (end (length bytes)) (timeout 10))
+  "Read up to END - START octets. Return count, zero at EOF for nonempty spans."
+  (check-type stream peer-stream)
+  (checked (ffi:transfer (handle stream) :read bytes start end (ffi:milliseconds timeout)) :read))
+
+(defun write-octets (stream bytes &key (start 0) (end (length bytes)) (timeout 10))
+  "Return the number of octets accepted, possibly a partial write."
+  (check-type stream peer-stream)
+  (checked (ffi:transfer (handle stream) :write bytes start end (ffi:milliseconds timeout)) :write))
+
 (defmacro with-open-stream ((var node address protocol &rest options) &body body)
   `(cl:with-open-stream (,var (open-stream ,node ,address ,protocol ,@options))
      ,@body))
@@ -38,13 +60,16 @@
 ;; For simple octet vectors pass each span directly to CFFI. Stage other
 ;; sequences through one bounded scratch buffer, including displaced arrays.
 (defun transfer-sequence (stream sequence start end direction)
-  (let* ((limit (or end (length sequence)))
-         (direct (typep sequence '(simple-array (unsigned-byte 8) (*))))
-         (buffer (if direct sequence (octets (min 65536 (- limit start))))))
-    (loop with pos = start
+  (let* ((length (length sequence))
+         (limit (or end length))
+         (direct (typep sequence '(simple-array (unsigned-byte 8) (*)))))
+    (unless (and (integerp start) (integerp limit) (<= 0 start limit length))
+      (checked :invalid direction))
+    (loop with buffer = (if direct sequence (octets (min ffi:+max-transfer+ (- limit start))))
+          with pos = start
           while (< pos limit)
           for offset = (if direct pos 0)
-          for size = (min 65536 (- limit pos))
+          for size = (min ffi:+max-transfer+ (- limit pos))
           for stop = (+ offset size)
           do (ecase direction
                (:read

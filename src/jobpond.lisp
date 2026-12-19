@@ -6,8 +6,8 @@
 (defun send-event (event mailbox &key id sender receiver)
   "Send a portable event record. Reuse ID when retrying the same delivery."
   (let ((payload (etypecase event
-                   (p2p:peer-connected (list :connected (p2p:peer event)))
-                   (p2p:peer-disconnected (list :disconnected (p2p:peer event)))
+                   (p2p:peer-connected (list :connected (p2p:peer-id event)))
+                   (p2p:peer-disconnected (list :disconnected (p2p:peer-id event)))
                    (p2p:event-overflow (list :overflow)))))
     (cl-jobpond:mailbox-send mailbox :id id :sender sender :receiver receiver
                                     :payload payload)))
