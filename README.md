@@ -50,7 +50,10 @@ Register before dialing. For automatic handling, pass a defined function
 or a protocol string and `:handler` accepting a stream and peer. Each
 registered handler has one serial acceptor thread. The stream closes on
 return or error. Pass `:on-error` a function of one condition to replace
-the default warning. Closing the node interrupts accepts and stream I/O.
+the default warning. If the callback itself fails, expect a warning rather
+than another callback. Closing the node interrupts accepts and stream I/O.
+After redefining a protocol, use the new function for future registrations.
+Existing acceptors keep their installed handler.
 
 For concurrent handling, pass `:executor` a function that schedules a
 zero-argument thunk exactly once or signals an error on rejection. With
@@ -69,6 +72,10 @@ append `-async` to obtain a request. Opening a stream also connects if needed.
 Check `p2p:request-ready-p` or call `p2p:await` for the result: `t` for
 connect, a `p2p:peer-stream` for open or accept. Multiple waiters share the
 same result and stream.
+
+If a blocking call unwinds before returning, its private request is cancelled
+and any unclaimed stream is closed. With `-async`, you own the request even
+if you interrupt a call to `await`.
 
 - Specify timeouts in seconds or `nil` for no caller deadline. Accepts default
   to `nil`, connects, opens and octet transfers to 10 seconds. Transport

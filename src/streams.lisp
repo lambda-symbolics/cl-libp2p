@@ -19,7 +19,7 @@
   (declare (ignore abort))
   (let ((status (ffi:release (handle stream))))
     (call-next-method)
-    (unless (= status -2) (checked status :close-stream) t)))
+    (unless (eq status :stale-handle) (checked status :close-stream) t)))
 
 (defun octets (length)
   (make-array length :element-type '(unsigned-byte 8)))
@@ -32,7 +32,7 @@
   (check-type byte (unsigned-byte 8))
   (let ((buffer (octets 1)))
     (setf (aref buffer 0) byte)
-    (when (zerop (write-octets stream buffer)) (checked -6 :write))
+    (when (zerop (write-octets stream buffer)) (checked :io :write))
     byte))
 
 ;; For simple octet vectors pass each span directly to CFFI. Stage other
@@ -56,7 +56,7 @@
                 (unless direct (replace buffer sequence :start2 pos :end2 (+ pos size)))
                 (loop while (< offset stop)
                       for n = (write-octets stream buffer :start offset :end stop)
-                      do (when (zerop n) (checked -6 :write))
+                      do (when (zerop n) (checked :io :write))
                          (incf offset n))
                 (incf pos size)))
           finally (return pos))))

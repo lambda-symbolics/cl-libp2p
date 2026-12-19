@@ -4,7 +4,7 @@
   "Wrap an address for listening or dialing. Rust validates it on use."
   (check-type text string)
   (unless (and (<= 2 (length text) 512) (char= (char text 0) #\/))
-    (checked -1 :multiaddress))
+    (checked :invalid :multiaddress))
   (%address (copy-seq text)))
 
 (defun make-peer (source)
@@ -13,7 +13,7 @@
          (suffix (search "/p2p/" text :from-end t))
          (id (subseq text (if suffix (+ suffix 5) 0))))
     (unless (and (<= 1 (length id) 128) (not (find #\/ id)))
-      (checked -1 :make-peer))
+      (checked :invalid :make-peer))
     (%peer id (when (and suffix (plusp suffix)) (multiaddress text)))))
 
 (defun peer-id (object)

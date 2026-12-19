@@ -1,15 +1,25 @@
 (in-package #:cl-libp2p)
 
-(defvar *protocol-names* (make-hash-table :test 'eq))
+(defvar *protocol-definitions* (make-hash-table :test 'eq))
 (defvar *protocol-lock* (bt2:make-lock))
 
 (defmacro define-protocol (name protocol (stream peer) &body body)
   "Define a handler for one incoming stream and its authenticated peer."
   `(progn
      (defun ,name (,stream ,peer) ,@body)
-     (bt2:with-lock-held (*protocol-lock*)
-       (setf (gethash #',name *protocol-names*) ,protocol))
+     (let ((wire-name ,protocol))
+       (check-type wire-name string)
+       (bt2:with-lock-held (*protocol-lock*)
+         (setf (gethash ',name *protocol-definitions*) (copy-seq wire-name))))
      ',name))
+
+(defun protocol-name (handler)
+  ;; Keep only the defining symbol and its current wire name. Never retain
+  ;; old function objects when reloading a protocol in a live image.
+  (bt2:with-lock-held (*protocol-lock*)
+    (loop for symbol being the hash-keys of *protocol-definitions* using (hash-value name)
+          when (and (fboundp symbol) (eq handler (symbol-function symbol)))
+            return (copy-seq name))))
 
 (defun report-protocol-error (on-error condition)
   ;; A broken reporter must not turn a handler failure into an executor
@@ -58,8 +68,7 @@
 EXECUTOR accepts a zero-argument thunk and must run it once or signal rejection."
   (when (functionp protocol)
     (setf handler protocol
-          protocol (or (bt2:with-lock-held (*protocol-lock*)
-                         (gethash handler *protocol-names*))
+          protocol (or (protocol-name handler)
                        (error "Use DEFINE-PROTOCOL or supply a name and :HANDLER."))))
   (check-type protocol string)
   (check-type executor function)
@@ -70,7 +79,7 @@ EXECUTOR accepts a zero-argument thunk and must run it once or signal rejection.
       (check-result
        (bt2:with-lock-held ((node-lock node))
          (cond ((failure node))
-               ((gethash name (handlers node)) -5)
+               ((gethash name (handlers node)) :busy)
                (t (setf (gethash name (handlers node))
                         (bt2:make-thread
                          (lambda () (serve-protocol node name handler executor on-error))
