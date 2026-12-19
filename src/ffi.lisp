@@ -1,12 +1,13 @@
 (defpackage #:cl-libp2p.ffi
   (:use #:cl #:cffi)
   (:export #:ensure-library #:new-node #:address #:peer #:register-protocol
-           #:submit #:cancel #:receive #:transfer #:release))
+           #:connected-peers #:submit #:cancel #:receive #:transfer #:release))
 (in-package #:cl-libp2p.ffi)
 
 (defcfun "clp2p_abi_version" :uint32)
 (defcfun "clp2p_node_new" :int64 (addr :pointer) (len :size))
 (defcfun "clp2p_node_address" :int64 (node :int64) (dst :pointer) (cap :size))
+(defcfun "clp2p_connected_peers" :int64 (node :int64) (dst :pointer) (cap :size))
 (defcfun "clp2p_stream_peer" :int64 (stream :int64) (dst :pointer) (cap :size))
 (defcfun "clp2p_register" :int64 (node :int64) (name :pointer) (len :size))
 (defcfun "clp2p_submit" :int64 (node :int64) (op :uint32) (addr :pointer)
@@ -29,8 +30,8 @@
                                     #-darwin "result/lib/libclp2p.so")))
              (library (load-foreign-library (truename file)))
              (version (clp2p-abi-version)))
-        (unless (= version 2)
-          (error "Expected clp2p ABI 2, got ~D from ~A" version file))
+        (unless (= version 3)
+          (error "Expected clp2p ABI 3, got ~D from ~A" version file))
         (setf *library* library)))))
 
 ;; The supported multiaddresses and protocol identifiers are ASCII. Never
@@ -59,15 +60,16 @@
                         addr (1- alen) proto (1- plen) ms)))
       -1))
 
-(defun read-text (fn handle)
-  (with-foreign-object (ptr :uint8 512)
-    (let ((n (funcall fn handle ptr 512)))
+(defun read-text (fn handle &optional (capacity 512))
+  (with-foreign-object (ptr :uint8 capacity)
+    (let ((n (funcall fn handle ptr capacity)))
       (cond ((minusp n) n)
-            ((> n 512) (error "Invalid text length ~D" n))
+            ((> n capacity) (error "Invalid text length ~D" n))
             (t (foreign-string-to-lisp ptr :count n :encoding :ascii))))))
 
 (defun address (handle) (read-text #'clp2p-node-address handle))
 (defun peer (handle) (read-text #'clp2p-stream-peer handle))
+(defun connected-peers (handle) (read-text #'clp2p-connected-peers handle (* 32 129)))
 
 (defun receive (node)
   ;; Native int64 fields followed by at most 128 peer ID bytes.

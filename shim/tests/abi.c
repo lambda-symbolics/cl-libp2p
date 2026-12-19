@@ -86,6 +86,10 @@ static void exchange(void) {
     n = clp2p_stream_peer(in, peer, sizeof(peer));
     assert(n > 0 && clp2p_node_address(client, addr, sizeof(addr)) == n + 5);
     assert(!memcmp(peer, addr + 5, n));
+    assert(clp2p_connected_peers(server, NULL, 0) == n);
+    assert(clp2p_connected_peers(server, addr, 1) == CLP2P_SHORT);
+    assert(clp2p_connected_peers(server, addr, sizeof(addr)) == n);
+    assert(!memcmp(peer, addr, n));
     assert(clp2p_write(out, NULL, 0, 0) == 0);
     assert(clp2p_write(out, NULL, 1, 0) == CLP2P_INVALID);
     assert(clp2p_write(out, SPAN("a\0b"), WAIT) == 3);

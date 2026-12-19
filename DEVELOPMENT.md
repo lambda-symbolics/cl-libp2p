@@ -8,14 +8,15 @@
 - Keep the libp2p swarm, Tokio runtime and live network objects in Rust.
 - Keep the versioned C ABI small enough to review in full. Isolate CFFI
   declarations from the public Lisp API.
-- Submit connect, open and accept through ABI v2. In [events.rs](shim/src/events.rs),
+- Submit connect, open and accept through ABI v3. In [events.rs](shim/src/events.rs),
   reserve one completion slot per outstanding request. Keep the node and its
   runtime out of spawned tasks. Attach stream handles at collection time.
 - Use one Bordeaux Threads dispatcher per node in [api.lisp](src/api.lisp).
   Publish requests under the node lock before dispatching results. Release
   the lock before waiting in C, joining a thread or signalling an error.
   Keep peer notices separate from completions. Run application code on
-  caller threads or through the optional Jobpond adapter.
+  caller threads, serial protocol acceptors or a caller-provided executor.
+  Use the native peer snapshot to recover from dropped notices.
 - Transfer octets directly from Lisp threads through [ffi.lisp](src/ffi.lisp).
   Keep the dispatcher out of the data path.
 

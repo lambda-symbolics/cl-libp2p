@@ -1,8 +1,12 @@
 (defpackage #:cl-libp2p
   (:nicknames #:p2p)
   (:use #:cl)
-  (:local-nicknames (#:ffi #:cl-libp2p.ffi))
+  (:local-nicknames (#:ffi #:cl-libp2p.ffi) (#:gray #:trivial-gray-streams))
+  (:shadow #:with-open-stream)
   (:export #:node #:make-node #:with-node #:node-address #:close-node
+           #:with-open-stream #:with-accepted-stream #:define-protocol #:do-events
+           #:multiaddress #:address-string #:make-peer #:peer-id #:addresses #:connected-peers
+           #:timeout #:closed #:busy #:cancelled
            #:register-protocol #:connect #:connect-async
            #:open-stream #:open-stream-async #:accept-stream #:accept-stream-async
            #:peer-stream #:stream-peer #:read-octets #:write-octets #:close-stream
@@ -21,13 +25,17 @@
 (define-condition p2p-closed (p2p-error) ())
 (define-condition p2p-busy (p2p-error) ())
 (define-condition p2p-cancelled (p2p-error) ())
+(define-condition timeout (p2p-timeout) ())
+(define-condition closed (p2p-closed) ())
+(define-condition busy (p2p-busy) ())
+(define-condition cancelled (p2p-cancelled) ())
 (define-condition unsupported-protocol (p2p-error) ())
 
 (defun checked (value operation)
   (when (and (integerp value) (minusp value))
     (error (case value
-             ((-2 -7) 'p2p-closed) (-4 'p2p-timeout) (-5 'p2p-busy)
-             (-8 'unsupported-protocol) (-10 'p2p-cancelled) (t 'p2p-error))
+             ((-2 -7) 'closed) (-4 'timeout) (-5 'busy)
+             (-8 'unsupported-protocol) (-10 'cancelled) (t 'p2p-error))
            :operation operation
            :status (case value
                      (-1 :invalid) (-2 :stale-handle) (-3 :short-buffer)
@@ -36,9 +44,10 @@
   value)
 
 (defun milliseconds (seconds)
+  (unless seconds (return-from milliseconds #xffffffff))
   (check-type seconds (real 0 *))
   (let ((ms (ceiling (* 1000 (rational seconds)))))
-    (check-type ms (unsigned-byte 32))
+    (check-type ms (integer 0 #xfffffffe))
     ms))
 
 (defclass node ()
@@ -47,11 +56,28 @@
    (dispatcher :accessor dispatcher)
    (failure :initform nil :accessor failure)
    (requests :initform (make-hash-table) :reader requests)
+   (handlers :initform (make-hash-table :test 'equal) :reader handlers)
    (events :initform nil :accessor events)
    (available :initform (bt2:make-condition-variable) :reader available)))
 
-(defclass peer-stream ()
-  ((handle :initarg :handle :reader handle)))
+(defclass peer-stream (gray:fundamental-binary-input-stream gray:fundamental-binary-output-stream)
+  ((handle :initarg :handle :reader handle)
+   (node :initarg :node :reader stream-node)))
+
+(defstruct (multiaddress (:constructor %address (text)))
+  (text "" :type string :read-only t))
+
+(defstruct (peer (:constructor %peer (id address)) (:conc-name %peer-))
+  (id "" :type string :read-only t)
+  (address nil :type (or null multiaddress) :read-only t))
+
+(defun address-string (address)
+  (etypecase address
+    (string address)
+    (multiaddress (copy-seq (multiaddress-text address)))
+    (peer (if (%peer-address address)
+              (address-string (%peer-address address))
+              (concatenate 'string "/p2p/" (%peer-id address))))))
 
 (defclass request ()
   ((node :initarg :node :reader request-node)
@@ -89,7 +115,7 @@
     (unless request (error "Unknown libp2p request ~D" id))
     (settle request (cond ((minusp status) status)
                           ((zerop status) t)
-                          (t (make-instance 'peer-stream :handle status))))
+                          (t (make-instance 'peer-stream :node node :handle status))))
     (remhash id (requests node))))
 
 (defun enqueue (node kind peer)
@@ -112,7 +138,6 @@
                (multiple-value-bind (kind id status peer) (ffi:receive (handle node))
                  (bt2:with-lock-held ((node-lock node))
                    (cond ((failure node) (return))
-                         ((= kind -4)) ; maximum native wait elapsed
                          ((minusp kind) (setf reason kind) (return))
                          ((= kind 1) (complete node id status))
                          (t (enqueue node kind peer))))))
@@ -122,7 +147,7 @@
 (defun make-node (&key (listen ""))
   "Create a fresh identity. Omit LISTEN for a dial-only node."
   (ffi:ensure-library)
-  (let ((id (checked (ffi:new-node listen) :make-node)) (started nil))
+  (let ((id (checked (ffi:new-node (address-string listen)) :make-node)) (started nil))
     (unwind-protect
          (let ((node (make-instance 'node :handle id)))
            (setf (dispatcher node) (bt2:make-thread (lambda () (dispatch node))
@@ -145,7 +170,7 @@
   (check-type node node)
   (checked (ffi:address (handle node)) :node-address))
 
-(defun register-protocol (node name)
+(defun register-name (node name)
   (check-type node node)
   (checked (ffi:register-protocol (handle node) name) :register-protocol)
   name)
@@ -166,12 +191,12 @@
      operation)))
 
 (defun connect-async (node address &key (timeout 10))
-  (submit node :connect address "" timeout))
+  (submit node :connect (address-string address) "" timeout))
 
 (defun open-stream-async (node address protocol &key (timeout 10))
-  (submit node :open address protocol timeout))
+  (submit node :open (address-string address) protocol timeout))
 
-(defun accept-stream-async (node protocol &key (timeout 10))
+(defun accept-stream-async (node protocol &key timeout)
   (submit node :accept "" protocol timeout))
 
 (defun request-ready-p (request)
@@ -213,13 +238,21 @@
                           (lambda () (or (failure node) (pop (events node)))))
                 :next-event))
 
+(defmacro do-events ((event node &key timeout) &body body)
+  "Consume events until timeout or node shutdown. RETURN exits early."
+  (let ((source (gensym)) (seconds (gensym)))
+    `(let ((,source ,node) (,seconds ,timeout))
+       (loop for ,event = (handler-case (next-event ,source :timeout ,seconds)
+                            (closed () nil))
+             while ,event do (locally ,@body)))))
+
 (defun connect (node address &key (timeout 10))
   (await (connect-async node address :timeout timeout)))
 
 (defun open-stream (node address protocol &key (timeout 10))
   (await (open-stream-async node address protocol :timeout timeout)))
 
-(defun accept-stream (node protocol &key (timeout 10))
+(defun accept-stream (node protocol &key timeout)
   (await (accept-stream-async node protocol :timeout timeout)))
 
 (defun stream-peer (stream)
@@ -228,8 +261,7 @@
 
 (defun close-stream (stream)
   (check-type stream peer-stream)
-  (let ((status (ffi:release (handle stream))))
-    (unless (= status -2) (checked status :close-stream) t)))
+  (close stream))
 
 (defun read-octets (stream bytes &key (start 0) (end (length bytes)) (timeout 10))
   "Read up to END - START octets. Return count, zero at EOF for nonempty spans."

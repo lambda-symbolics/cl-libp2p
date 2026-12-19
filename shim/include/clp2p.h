@@ -8,7 +8,8 @@
 extern "C" {
 #endif
 
-#define CLP2P_ABI_VERSION 2u
+#define CLP2P_ABI_VERSION 3u
+#define CLP2P_FOREVER UINT32_MAX
 #define CLP2P_MAX_IO 65536u
 #define CLP2P_INVALID     (-1)
 #define CLP2P_HANDLE      (-2)
@@ -29,7 +30,8 @@ extern "C" {
  * Addresses are UTF-8 (<=512 bytes). Protocols start with '/' and contain
  * 2..128 printable, non-space ASCII bytes. No callbacks or retained pointers.
  *
- * Call on application threads. A timeout is in milliseconds (0 polls).
+ * Call on application threads. Timeouts use ms (0 polls, FOREVER waits
+ * without a caller deadline, transport and negotiation limits still apply).
  * BUSY indicates a resource limit or concurrent use of the same direction
  * or accept queue. A timed-out open can finish negotiation in the background
  * but returns no handle. A stuck negotiation (60 seconds) stops the node.
@@ -50,10 +52,14 @@ int64_t clp2p_node_new(const uint8_t *addr, size_t len);
  * Return byte count. Query with cap=0. SHORT leaves the entire buffer alone. */
 int64_t clp2p_node_address(int64_t node, uint8_t *dst, size_t cap);
 int64_t clp2p_stream_peer(int64_t stream, uint8_t *dst, size_t cap);
+/* Snapshot of ASCII peer IDs separated by LF, at most 32 * 129 bytes.
+ * Same size/SHORT contract as node_address. Empty means no connections. */
+int64_t clp2p_connected_peers(int64_t node, uint8_t *dst, size_t cap);
 
 /* Register before dialing. Registration is idempotent and lasts until node
  * close. Poll accept regularly: excess inbound streams can be dropped.
- * Open dials an address including /p2p/<peer-id> or reuses its connection.
+ * Open and connect take a full address including /p2p/<peer-id>, or just
+ * /p2p/<peer-id> to reuse an established connection (IO if absent).
  * Accept and open return stream handles. */
 int64_t clp2p_register(int64_t node, const uint8_t *name, size_t len);
 int64_t clp2p_accept(int64_t node, const uint8_t *name, size_t len, uint32_t ms);

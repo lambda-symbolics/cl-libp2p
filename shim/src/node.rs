@@ -97,7 +97,9 @@ fn destination(text: &str) -> Result<(PeerId, Multiaddr)> {
     let Some(Protocol::P2p(peer)) = address.pop() else {
         return Err(Error::Invalid);
     };
-    tcp_address(&address, true)?;
+    if !address.is_empty() {
+        tcp_address(&address, true)?;
+    }
     Ok((peer, address))
 }
 
@@ -113,6 +115,7 @@ async fn drive(
     mut swarm: Swarm<Network>,
     mut commands: mpsc::Receiver<Dial>,
     notices: mpsc::Sender<Notice>,
+    peers: Arc<Mutex<Vec<PeerId>>>,
     stop: CancellationToken,
 ) {
     let _guard = stop.clone().drop_guard();
@@ -126,6 +129,10 @@ async fn drive(
                 if reply.is_closed() { continue; }
                 if swarm.is_connected(&peer) {
                     let _ = reply.send(Ok(()));
+                    continue;
+                }
+                if address.is_empty() {
+                    let _ = reply.send(Err(Error::Io));
                     continue;
                 }
                 if pending.len() >= MAX_DIALS as usize {
@@ -142,10 +149,16 @@ async fn drive(
                 SwarmEvent::ConnectionEstablished { connection_id, peer_id, .. } => {
                     connections += 1;
                     if connections > CONNECTION_BUDGET { return; }
+                    let Ok(mut snapshot) = peers.lock() else { return };
+                    snapshot.push(peer_id);
+                    drop(snapshot);
                     notify(&notices, Notice::Connected(peer_id));
                     if let Some(reply) = pending.remove(&connection_id) { let _ = reply.send(Ok(())); }
                 }
                 SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                    let Ok(mut snapshot) = peers.lock() else { return };
+                    snapshot.retain(|p| *p != peer_id);
+                    drop(snapshot);
                     notify(&notices, Notice::Disconnected(peer_id));
                 }
                 SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
@@ -191,6 +204,7 @@ pub struct Node {
     pub stop: CancellationToken,
     pub(crate) runtime: Runtime,
     pub events: Events,
+    peers: Arc<Mutex<Vec<PeerId>>>,
     dial: mpsc::Sender<Dial>,
     control: Control,
     incoming: Mutex<HashMap<StreamProtocol, Incoming>>,
@@ -238,11 +252,19 @@ impl Node {
         let (dial, commands) = mpsc::channel(8);
         let stop = CancellationToken::new();
         let (events, notices) = Events::new();
-        runtime.spawn(drive(swarm, commands, notices, stop.clone()));
+        let peers = Arc::default();
+        runtime.spawn(drive(
+            swarm,
+            commands,
+            notices,
+            Arc::clone(&peers),
+            stop.clone(),
+        ));
         Ok(Self {
             address,
             stop,
             events,
+            peers,
             runtime,
             dial,
             control,
@@ -252,6 +274,15 @@ impl Node {
         })
     }
 
+    pub fn connected_peers(&self) -> Result<Vec<u8>> {
+        let peers = self.peers.lock().map_err(|_| Error::Closed)?.clone();
+        Ok(peers
+            .iter()
+            .map(PeerId::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes())
+    }
     pub(crate) fn wait<T>(
         &self,
         stop: &CancellationToken,
@@ -268,7 +299,13 @@ impl Node {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(Error::Closed),
-                result = timeout(Duration::from_millis(ms.into()), op) => result.map_err(|_| Error::Timeout)?,
+                result = async {
+                    if ms == u32::MAX {
+                        op.await
+                    } else {
+                        timeout(Duration::from_millis(ms.into()), op).await.map_err(|_| Error::Timeout)?
+                    }
+                } => result,
             }
         })
     }

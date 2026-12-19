@@ -18,7 +18,7 @@
           inherit (pkgs) lib stdenv rustPlatform;
           manifest = (builtins.fromTOML (builtins.readFile ./shim/Cargo.toml)).package;
           library = "libclp2p${stdenv.hostPlatform.extensions.sharedLibrary}";
-          sbcl = pkgs.sbcl.withPackages (p: [ p.cffi p.bordeaux-threads ]);
+          sbcl = pkgs.sbcl.withPackages (p: [ p.cffi p.bordeaux-threads p.trivial-gray-streams ]);
           lispSource = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [ ./cl-libp2p.asd ./src ./tests ];

@@ -40,7 +40,7 @@ fn boundary(id: i64, op: impl FnOnce() -> Result<i64> + std::panic::UnwindSafe) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clp2p_abi_version() -> u32 {
-    2
+    3
 }
 
 /// # Safety
@@ -62,6 +62,17 @@ pub unsafe extern "C" fn clp2p_node_address(id: i64, dst: *mut u8, cap: usize) -
         let node = handles::node(id)?;
         // SAFETY: caller supplies exclusive output, independent of node storage.
         unsafe { buffer::output(dst, cap, || Ok(node.address.as_bytes().to_vec())) }
+    })
+}
+
+/// # Safety
+/// `dst` must supply `cap` exclusive writable bytes as specified in clp2p.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_connected_peers(id: i64, dst: *mut u8, cap: usize) -> i64 {
+    boundary(id, || {
+        let node = handles::node(id)?;
+        // SAFETY: caller supplies exclusive output, independent of the snapshot.
+        unsafe { buffer::output(dst, cap, || node.connected_peers()) }
     })
 }
 

@@ -1,8 +1,9 @@
 (asdf:defsystem "cl-libp2p"
   :description "Authenticated libp2p streams, requests and peer events"
-  :depends-on ("cffi" (:version "bordeaux-threads" "0.9.4"))
+  :depends-on ("cffi" "trivial-gray-streams" (:version "bordeaux-threads" "0.9.4"))
   :serial t
-  :components ((:file "src/ffi") (:file "src/api"))
+  :components ((:file "src/ffi") (:file "src/api") (:file "src/peers")
+               (:file "src/streams") (:file "src/protocols"))
   :in-order-to ((test-op (test-op "cl-libp2p/tests"))))
 
 (asdf:defsystem "cl-libp2p/tests"

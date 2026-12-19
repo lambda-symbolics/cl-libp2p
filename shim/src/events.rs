@@ -94,7 +94,13 @@ impl Node {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                result = tokio::time::timeout_at(deadline, op) => result.unwrap_or(Err(Error::Timeout)),
+                result = async {
+                    if ms == u32::MAX {
+                        op.await
+                    } else {
+                        tokio::time::timeout_at(deadline, op).await.unwrap_or(Err(Error::Timeout))
+                    }
+                } => result,
             };
             // Each pending ID owns one reply slot until the caller consumes it.
             if tx.try_send((id, result)).is_ok() {

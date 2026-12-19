@@ -4,7 +4,7 @@
 (in-package #:clp2p-smoke)
 
 (load-foreign-library (truename (first (uiop:command-line-arguments))))
-(assert (= 2 (foreign-funcall "clp2p_abi_version" :uint32)))
+(assert (= 3 (foreign-funcall "clp2p_abi_version" :uint32)))
 
 (define-condition shim-error (error)
   ((status :initarg :status :reader status))
