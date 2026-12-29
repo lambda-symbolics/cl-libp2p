@@ -20,7 +20,7 @@ nix develop -c sbcl
 ```
 
 For a separate installation, set `CLP2P_LIBRARY` to the absolute path of
-libclp2p (ABI v5) before creating the first node. The default is `result/lib`.
+libclp2p (development ABI 0) before creating the first node. The default is `result/lib`.
 
 Define a one-byte echo protocol and call it over a binary Gray stream:
 

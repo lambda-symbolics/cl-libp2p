@@ -8,7 +8,8 @@
 - Keep the libp2p swarm, Tokio runtime and live network objects in Rust.
 - Keep the versioned C ABI small enough to review in full. Isolate CFFI
   declarations from the public Lisp API.
-- Submit connect, open and accept through ABI v5. In [events.rs](shim/src/events.rs),
+- Rebuild the shim and reload Lisp in a fresh process after changing the ABI.
+- Submit connect, open and accept through the ABI. In [events.rs](shim/src/events.rs),
   reserve one completion slot per outstanding request. Keep the node and its
   runtime out of spawned tasks. Attach stream handles at collection time.
   Bound unfinished negotiations independently of caller deadlines. Disconnect

@@ -46,7 +46,7 @@ fn boundary(id: i64, op: impl FnOnce() -> Result<i64> + std::panic::UnwindSafe) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clp2p_abi_version() -> u32 {
-    5
+    0
 }
 
 /// # Safety

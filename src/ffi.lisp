@@ -6,7 +6,7 @@
            #:connected-peers #:submit #:cancel #:receive #:transfer #:release))
 (in-package #:cl-libp2p.ffi)
 
-(defconstant +abi-version+ 5)
+(defconstant +abi-version+ 0)
 (defconstant +max-transfer+ 65536)
 (defconstant +max-text+ 512)
 (defconstant +max-peer-id+ 128)

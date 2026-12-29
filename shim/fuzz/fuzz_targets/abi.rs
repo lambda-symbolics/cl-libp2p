@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 // Keep dialing impossible, even for a generated, syntactically valid address.
 // Exercise the address parser with a suffix that cannot contain a peer ID.
 fuzz_target!(|input: &[u8]| {
-    assert_eq!(clp2p_abi_version(), 5);
+    assert_eq!(clp2p_abi_version(), 0);
     let mut dst = [0; MAX_TEXT];
     let name = b"/fuzz";
     // SAFETY: all input slices and the exclusive output array live through

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define CLP2P_ABI_VERSION 5u
+#define CLP2P_ABI_VERSION 0u
 #define CLP2P_MAX_TEXT 512u
 #define CLP2P_FOREVER UINT32_MAX
 #define CLP2P_MAX_IO 65536u

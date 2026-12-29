@@ -4,7 +4,7 @@
 (in-package #:clp2p-smoke)
 
 (load-foreign-library (truename (first (uiop:command-line-arguments))))
-(assert (= 5 (foreign-funcall "clp2p_abi_version" :uint32)))
+(assert (= 0 (foreign-funcall "clp2p_abi_version" :uint32)))
 
 (defconstant +open+ 2)
 (defconstant +accept+ 3)
