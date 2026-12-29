@@ -30,11 +30,13 @@
               root = ./shim;
               fileset = lib.fileset.unions [
                 ./shim/Cargo.toml ./shim/Cargo.lock ./shim/src ./shim/include
+                ./shim/vendor
                 ./shim/fuzz/Cargo.toml ./shim/fuzz/fuzz_targets
               ];
             };
             cargoLock.lockFile = ./shim/Cargo.lock;
-            nativeBuildInputs = lib.optional stdenv.hostPlatform.isDarwin pkgs.fixDarwinDylibNames;
+            nativeBuildInputs = [ pkgs.pkg-config ] ++ lib.optional stdenv.hostPlatform.isDarwin pkgs.fixDarwinDylibNames;
+            buildInputs = [ pkgs.aws-lc ];
             installPhase = ''
               runHook preInstall
               install -Dm755 target/${stdenv.hostPlatform.rust.rustcTarget}/release/${library} "$out/lib/${library}"
@@ -70,7 +72,8 @@
             lint = stdenv.mkDerivation {
               name = "clp2p-lint";
               inherit (shim) src cargoDeps;
-              nativeBuildInputs = with pkgs; [ cargo rustc rustfmt clippy rustPlatform.cargoSetupHook ];
+              nativeBuildInputs = with pkgs; [ cargo rustc rustfmt clippy rustPlatform.cargoSetupHook pkg-config ];
+              buildInputs = [ pkgs.aws-lc ];
               buildPhase = ''
                 rustc -Vv
                 cargo fmt --all --check

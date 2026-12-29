@@ -175,9 +175,26 @@ static void exchange(void) {
     assert(clp2p_close(client) == CLP2P_HANDLE);
 }
 
+static void services(void) {
+    uint8_t bytes[CLP2P_MAX_IO] = {42};
+    assert(clp2p_node_configured(NULL, 0, NULL, 0, UINT32_MAX) == CLP2P_INVALID);
+    assert(clp2p_identity_generate(NULL, 1) == CLP2P_INVALID);
+    assert(clp2p_identity_copy(NULL, 0, NULL, 1) == CLP2P_INVALID);
+    int64_t node = clp2p_node_configured(NULL, 0, NULL, 0, CLP2P_GOSSIPSUB);
+    assert(node > 0);
+    assert(clp2p_service(node, SPAN("stats"), NULL, 0, NULL, 0,
+                         bytes, sizeof(bytes) - 1) == CLP2P_SHORT);
+    assert(bytes[0] == 42);
+    assert(clp2p_service(node, SPAN("publish"), SPAN("test"), NULL, 1,
+                         bytes, sizeof(bytes)) == CLP2P_INVALID);
+    assert(clp2p_service(node, SPAN("stats"), NULL, 0, NULL, 0,
+                         bytes, sizeof(bytes)) > 0);
+    assert(clp2p_close(node) == 0);
+}
 int main(void) {
     assert(clp2p_abi_version() == CLP2P_ABI_VERSION);
     assert(clp2p_node_new(NULL, 1) == CLP2P_INVALID);
+    services();
     for (int i = 0; i < CYCLES; ++i) {
         event_wakeups();
         exchange();

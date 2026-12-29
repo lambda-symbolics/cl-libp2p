@@ -1,6 +1,8 @@
 //! One swarm per node. The worker never holds a Node or calls foreign code.
 #![forbid(unsafe_code)]
 
+use crate::network::{Network, RELAY_SERVER, destination, network, transport_address};
+use crate::services::Services;
 use crate::{Error, Result, events::Events};
 use futures::{
     AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt,
@@ -8,13 +10,13 @@ use futures::{
     stream::FuturesUnordered,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, connection_limits,
+    Multiaddr, PeerId, StreamProtocol, Swarm,
     multiaddr::Protocol,
-    noise,
-    swarm::{ConnectionId, NetworkBehaviour, Stream, SwarmEvent},
-    tcp, yamux,
+    swarm::{ConnectionId, Stream, SwarmEvent},
 };
-use libp2p_stream::{Behaviour, Control, IncomingStreams, OpenStreamError};
+#[cfg(test)]
+use libp2p_stream::Behaviour;
+use libp2p_stream::{Control, IncomingStreams, OpenStreamError};
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -28,52 +30,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 static NODES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(16)));
-const CONNECT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT: Duration = Duration::from_secs(10);
 const NEGOTIATION: Duration = Duration::from_secs(60);
 const STREAM_SLOTS: usize = 64;
-const PER_PEER: usize = 8;
-const MAX_DIALS: u32 = 4;
-// libp2p-stream 0.5.0-alpha retains a sender per established connection
-// after disconnect. Bound retained metadata even under continuous churn.
-const CONNECTION_BUDGET: usize = 4096;
-
-#[derive(NetworkBehaviour)]
-struct Network {
-    limits: connection_limits::Behaviour,
-    streams: Behaviour,
-}
-
-fn network() -> Result<Swarm<Network>> {
-    let limits = connection_limits::ConnectionLimits::default()
-        .with_max_pending_incoming(Some(8))
-        .with_max_pending_outgoing(Some(MAX_DIALS))
-        .with_max_established(Some(32))
-        .with_max_established_per_peer(Some(1));
-    let builder = SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default().nodelay(true),
-            noise::Config::new,
-            || {
-                let mut config = yamux::Config::default();
-                config.set_max_num_streams(PER_PEER);
-                config
-            },
-        )
-        .map_err(|_| Error::Io)?
-        .with_behaviour(|_| Network {
-            limits: connection_limits::Behaviour::new(limits),
-            streams: Behaviour::new(),
-        })
-        .map_err(|_| Error::Io)?;
-    Ok(builder
-        .with_swarm_config(|c| {
-            c.with_max_negotiating_inbound_streams(4)
-                .with_idle_connection_timeout(Duration::from_secs(60))
-        })
-        .with_connection_timeout(CONNECT)
-        .build())
-}
+pub(crate) const PER_PEER: usize = 8;
+pub(crate) const MAX_DIALS: u32 = 4;
 
 pub fn protocol(name: &str) -> Result<StreamProtocol> {
     if !(2..=128).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_graphic()) {
@@ -82,28 +43,11 @@ pub fn protocol(name: &str) -> Result<StreamProtocol> {
     StreamProtocol::try_from_owned(name.to_owned()).map_err(|_| Error::Invalid)
 }
 
-fn tcp_address(addr: &Multiaddr, dialing: bool) -> Result<()> {
-    let mut parts = addr.iter();
-    let specified = match parts.next() {
-        Some(Protocol::Ip4(ip)) => !ip.is_unspecified(),
-        Some(Protocol::Ip6(ip)) => !ip.is_unspecified(),
-        _ => false,
-    };
-    match (specified, parts.next(), parts.next()) {
-        (true, Some(Protocol::Tcp(port)), None) if !dialing || port != 0 => Ok(()),
-        _ => Err(Error::Invalid),
-    }
-}
-
-fn destination(text: &str) -> Result<(PeerId, Multiaddr)> {
-    let mut address: Multiaddr = text.parse().map_err(|_| Error::Invalid)?;
-    let Some(Protocol::P2p(peer)) = address.pop() else {
-        return Err(Error::Invalid);
-    };
-    if !address.is_empty() {
-        tcp_address(&address, true)?;
-    }
-    Ok((peer, address))
+struct Command {
+    op: String,
+    arg: String,
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 struct Dial {
@@ -120,14 +64,25 @@ struct Open {
 }
 
 impl Open {
-    async fn negotiate(self, mut control: Control, limit: Duration) -> Option<PeerId> {
+    async fn negotiate(
+        self,
+        mut control: Control,
+        connection: Option<ConnectionId>,
+        limit: Duration,
+    ) -> Option<PeerId> {
         let Self {
             peer,
             protocol,
             slot,
             reply,
         } = self;
-        let result = timeout(limit, control.open_stream(peer, protocol)).await;
+        let result = timeout(limit, async {
+            match connection {
+                Some(id) => control.open_on(peer, id, protocol).await,
+                None => control.open_stream(peer, protocol).await,
+            }
+        })
+        .await;
         let stalled = result.is_err();
         let _ = reply.send(match result {
             Ok(Ok(stream)) => Ok(PendingStream(peer, stream, slot)),
@@ -174,39 +129,42 @@ async fn drive(
     mut swarm: Swarm<Network>,
     mut commands: mpsc::Receiver<Dial>,
     mut opens: mpsc::Receiver<Open>,
+    mut calls: mpsc::Receiver<Command>,
     notices: mpsc::Sender<Notice>,
     peers: Arc<Mutex<Vec<PeerId>>>,
     stop: CancellationToken,
 ) {
     let _guard = stop.clone().drop_guard();
     let mut pending = Dials::default();
-    let mut active = HashMap::new();
+    let mut services = Services::default();
+    let mut active: HashMap<PeerId, Vec<ConnectionId>> = HashMap::new();
     let mut negotiating = FuturesUnordered::new();
-    let mut connections = 0;
     loop {
         tokio::select! {
             _ = stop.cancelled() => return,
+            request = calls.recv() => {
+                let Some(cmd) = request else { return };
+                if !cmd.reply.is_closed() {
+                    let result = services.call(&mut swarm, &cmd.op, &cmd.arg, &cmd.data);
+                    let _ = cmd.reply.send(result);
+                }
+            }
             request = opens.recv() => {
                 let Some(open) = request else { return };
                 if open.reply.is_closed() { continue; }
-                let Some(&id) = active.get(&open.peer) else {
+                let Some(&id) = active.get(&open.peer).and_then(|ids| ids.last()) else {
                     let _ = open.reply.send(Err(Error::Io));
                     continue;
                 };
-                // First poll before advancing the swarm: libp2p-stream otherwise
-                // creates a pending dial queue if this connection disappears.
                 let control = swarm.behaviour().streams.new_control();
-                let mut task = Box::pin(async move {
-                    (id, open.negotiate(control, NEGOTIATION).await)
+                negotiating.push(async move {
+                    (id, open.negotiate(control, Some(id), NEGOTIATION).await)
                 });
-                if futures::poll!(&mut task).is_pending() {
-                    negotiating.push(task);
-                }
             }
             Some((id, stalled)) = negotiating.next(), if !negotiating.is_empty() => {
                 // A late watchdog must not close a replacement connection.
-                if let Some(peer) = stalled && active.get(&peer) == Some(&id) {
-                    active.remove(&peer);
+                if let Some(peer) = stalled && let Some(ids) = active.get_mut(&peer) && ids.contains(&id) {
+                    ids.retain(|i| *i != id);
                     swarm.close_connection(id);
                 }
             }
@@ -233,9 +191,7 @@ async fn drive(
             }
             event = swarm.select_next_some() => match event {
                 SwarmEvent::ConnectionEstablished { connection_id, peer_id, num_established, .. } => {
-                    connections += 1;
-                    if connections > CONNECTION_BUDGET { return; }
-                    active.insert(peer_id, connection_id);
+                    active.entry(peer_id).or_default().push(connection_id);
                     if let Some(notice) = transition(peer_id, true, num_established.get()) {
                         let Ok(mut snapshot) = peers.lock() else { return };
                         snapshot.push(peer_id);
@@ -244,7 +200,8 @@ async fn drive(
                     }
                     pending.finish(connection_id, |peer| *peer == peer_id);
                 }
-                SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
+                SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                    if let Some(ids) = active.get_mut(&peer_id) { ids.retain(|i| *i != connection_id); }
                     let Some(notice) = transition(peer_id, false, num_established) else { continue };
                     active.remove(&peer_id);
                     let Ok(mut snapshot) = peers.lock() else { return };
@@ -255,7 +212,8 @@ async fn drive(
                 SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
                     pending.finish(connection_id, |peer| swarm.is_connected(peer));
                 }
-                SwarmEvent::ListenerClosed { .. } => return,
+                SwarmEvent::Behaviour(event) => services.event(&mut swarm, event),
+                SwarmEvent::ListenerClosed { listener_id, .. } => services.listener_closed(&listener_id),
                 _ => {}
             }
         }
@@ -298,6 +256,7 @@ pub struct Node {
     peers: Arc<Mutex<Vec<PeerId>>>,
     dial: mpsc::Sender<Dial>,
     opens: mpsc::Sender<Open>,
+    calls: mpsc::Sender<Command>,
     control: Control,
     incoming: Mutex<HashMap<StreamProtocol, Incoming>>,
     slots: Arc<Semaphore>,
@@ -306,11 +265,18 @@ pub struct Node {
 
 impl Node {
     pub fn new(listen: &str) -> Result<Self> {
+        Self::configured(listen, "", 0)
+    }
+
+    pub fn configured(listen: &str, path: &str, flags: u32) -> Result<Self> {
+        if flags >= 64 {
+            return Err(Error::Invalid);
+        }
         let address = if listen.is_empty() {
             None
         } else {
             let addr = listen.parse().map_err(|_| Error::Invalid)?;
-            tcp_address(&addr, false)?;
+            transport_address(&addr, false)?;
             Some(addr)
         };
         let permit = NODES.clone().try_acquire_owned().map_err(|_| Error::Busy)?;
@@ -320,7 +286,12 @@ impl Node {
             .build()
             .map_err(|_| Error::Io)?;
         let (swarm, address) = runtime.block_on(async {
-            let mut swarm = network()?;
+            let key = if path.is_empty() {
+                libp2p::identity::Keypair::generate_ed25519()
+            } else {
+                crate::identity::load_or_create(path)?
+            };
+            let mut swarm = network(key, flags)?;
             let mut bound = Multiaddr::empty();
             if let Some(addr) = address {
                 swarm.listen_on(addr).map_err(|_| Error::Io)?;
@@ -336,6 +307,9 @@ impl Node {
                 })
                 .await
                 .map_err(|_| Error::Timeout)??;
+                if flags & RELAY_SERVER != 0 {
+                    swarm.add_external_address(bound.clone());
+                }
             }
             bound.push(Protocol::P2p(*swarm.local_peer_id()));
             Ok((swarm, bound.to_string()))
@@ -343,6 +317,7 @@ impl Node {
         let control = swarm.behaviour().streams.new_control();
         let (dial, commands) = mpsc::channel(8);
         let (opens, requests) = mpsc::channel(STREAM_SLOTS);
+        let (calls, service_requests) = mpsc::channel(16);
         let stop = CancellationToken::new();
         let (events, notices) = Events::new();
         let peers = Arc::default();
@@ -350,6 +325,7 @@ impl Node {
             swarm,
             commands,
             requests,
+            service_requests,
             notices,
             Arc::clone(&peers),
             stop.clone(),
@@ -362,6 +338,7 @@ impl Node {
             runtime,
             dial,
             opens,
+            calls,
             control,
             incoming: Mutex::default(),
             slots: Arc::new(Semaphore::new(STREAM_SLOTS)),
@@ -369,6 +346,20 @@ impl Node {
         })
     }
 
+    pub fn service(&self, op: String, arg: String, data: Vec<u8>) -> Result<Vec<u8>> {
+        let (reply, result) = oneshot::channel();
+        self.calls
+            .try_send(Command {
+                op,
+                arg,
+                data,
+                reply,
+            })
+            .map_err(|_| Error::Busy)?;
+        self.wait(&self.stop, 5000, async {
+            result.await.map_err(|_| Error::Closed)?
+        })
+    }
     pub fn connected_peers(&self) -> Result<Vec<u8>> {
         let peers = self.peers.lock().map_err(|_| Error::Closed)?.clone();
         Ok(peers
@@ -547,9 +538,9 @@ mod tests {
         };
         // Never poll this behaviour: its open cannot complete before the watchdog.
         let stalled = Behaviour::new();
-        let target = node
-            .runtime
-            .block_on(open.negotiate(stalled.new_control(), Duration::ZERO));
+        let target =
+            node.runtime
+                .block_on(open.negotiate(stalled.new_control(), None, Duration::ZERO));
         assert_eq!(target, Some(peer));
         assert_eq!(result.blocking_recv().unwrap().err(), Some(Error::Timeout));
         assert_eq!(node.slots.available_permits(), STREAM_SLOTS);

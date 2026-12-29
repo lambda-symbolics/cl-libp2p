@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define CLP2P_ABI_VERSION 4u
+#define CLP2P_ABI_VERSION 5u
 #define CLP2P_MAX_TEXT 512u
 #define CLP2P_FOREVER UINT32_MAX
 #define CLP2P_MAX_IO 65536u
@@ -42,12 +42,26 @@ extern "C" {
 uint32_t clp2p_abi_version(void);
 
 /* Create a node with a fresh identity. Supply /ip4/127.0.0.1/tcp/0 or
- * another concrete IPv4/IPv6 TCP address, or zero bytes for dial-only.
- * Up to 16 live nodes. Per node: 16 protocols, 32 simultaneous connections
- * (one per peer), 64 stream slots including outstanding requests, 8 Yamux
- * streams per connection. After 4096 lifetime connections the next one
- * shuts down the node (CLOSED). Close its handle and create a fresh node. */
+ * another concrete IP TCP or UDP/quic-v1 address, or zero bytes for dial-only.
+ * Up to 16 live nodes. Per node: 16 application protocols, 32 simultaneous
+ * connections, 64 stream slots including outstanding requests. */
 int64_t clp2p_node_new(const uint8_t *addr, size_t len);
+#define CLP2P_MDNS 1u
+#define CLP2P_KAD 2u
+#define CLP2P_AUTONAT 4u
+#define CLP2P_DCUTR 8u
+#define CLP2P_RELAY_SERVER 16u
+#define CLP2P_GOSSIPSUB 32u
+/* Absolute UTF-8 paths up to MAX_TEXT bytes. Configured opens or creates
+ * the identity (empty for ephemeral). Generate/copy require a new target. */
+int64_t clp2p_node_configured(const uint8_t *addr, size_t len, const uint8_t *path, size_t plen, uint32_t flags);
+int64_t clp2p_identity_generate(const uint8_t *path, size_t len);
+int64_t clp2p_identity_copy(const uint8_t *src, size_t len, const uint8_t *dst, size_t dlen);
+/* See docs/services.md. Op and arg: UTF-8 <= MAX_TEXT. Binary data <= MAX_IO.
+ * Supply exactly MAX_IO bytes of output even for commands returning no data.
+ * Returns response length. Command timeout does not roll back side effects. */
+int64_t clp2p_service(int64_t node, const uint8_t *op, size_t olen, const uint8_t *arg,
+                      size_t alen, const uint8_t *data, size_t len, uint8_t *dst, size_t cap);
 
 /* Return the bound address with /p2p/<peer-id> (just /p2p/<peer-id> when
  * dial-only), or the authenticated remote peer ID of a stream, respectively.

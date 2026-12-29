@@ -1,8 +1,8 @@
 # cl-libp2p
 
-Write Common Lisp protocols over authenticated libp2p streams. The current
-transport is IPv4 or IPv6 TCP with Noise and Yamux. Each node has a fresh
-identity, a Rust Tokio runtime and one Bordeaux Threads dispatcher.
+Write Common Lisp protocols over authenticated libp2p streams. Use TCP with
+Noise and Yamux, QUIC v1 or relayed circuits. Each node has a Tokio runtime
+and one Bordeaux Threads dispatcher. Identify and Ping run by default.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ nix develop -c sbcl
 ```
 
 For a separate installation, set `CLP2P_LIBRARY` to the absolute path of
-libclp2p (ABI v4) before creating the first node. The default is `result/lib`.
+libclp2p (ABI v5) before creating the first node. The default is `result/lib`.
 
 Define a one-byte echo protocol and call it over a binary Gray stream:
 
@@ -37,6 +37,24 @@ Define a one-byte echo protocol and call it over a binary Gray stream:
       (read-byte stream)))) ; => 42
 ```
 
+## Node configuration
+
+Omit `:identity` for a fresh key or pass a path in a private directory to
+load or create an Ed25519 key. See [identity storage](docs/identity.md).
+Use [the peerstore](docs/peerstore.md) to remember addresses and reconnect.
+
+```lisp
+(p2p:with-node (node :listen "/ip4/127.0.0.1/udp/0/quic-v1"
+                     :services '(:kad :gossipsub))
+  (p2p:subscribe node "example")
+  (values (p2p:node-address node) (p2p:node-stats node)))
+```
+
+Choose services explicitly: `:mdns`, `:kad`, `:autonat`, `:dcutr`,
+`:relay-server` and `:gossipsub`. See [transports](docs/network.md),
+[the Lisp API](docs/client.md) and [native service commands](docs/services.md).
+
+## Peers
 Use `p2p:make-peer` with a node, a full address including `/p2p/<peer-id>`
 or a bare ID. An ID alone requires an existing connection. Pass a peer,
 a `p2p:multiaddress` or a full address string to `connect` or `open-stream`.

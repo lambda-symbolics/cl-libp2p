@@ -4,6 +4,13 @@
   (:local-nicknames (#:ffi #:cl-libp2p.ffi) (#:gray #:trivial-gray-streams))
   (:shadow #:with-open-stream)
   (:export #:node #:make-node #:with-node #:node-address #:close-node
+           #:generate-identity #:import-identity #:export-identity
+           #:known-peers #:remember-peer #:forget-peer #:peer-info #:reconnect
+           #:identify #:identity-info #:identity-agent #:identity-protocol #:identity-observed
+           #:identity-listen #:identity-supports #:ping #:disconnect #:mdns-peers
+           #:kad-add #:kad-bootstrap #:kad-find #:kad-peers #:relay-reserve #:relay-addresses
+           #:autonat-status #:subscribe #:unsubscribe #:publish #:receive-message
+           #:node-stats #:node-logs
            #:with-open-stream #:with-accepted-stream #:define-protocol #:do-events
            #:multiaddress #:address-string #:make-peer #:peer-id #:addresses #:connected-peers
            #:timeout #:closed #:busy #:cancelled
@@ -45,6 +52,8 @@
    (dispatcher :accessor dispatcher)
    (failure :initform nil :accessor failure)
    (requests :initform (make-hash-table) :reader requests)
+   (peerstore :initform (make-hash-table :test 'equal) :reader peerstore)
+   (peer-clock :initform 0 :accessor peer-clock)
    (handlers :initform (make-hash-table :test 'equal) :reader handlers)
    (events :initform (make-array +event-capacity+ :initial-element nil) :reader events)
    (head :initform 0 :accessor event-head)

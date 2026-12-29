@@ -249,6 +249,9 @@
     (assert (not (bt2:thread-alive-p (p2p::dispatcher node))))))
 
 (defun run ()
+  (check-identity)
+  (check-peerstore)
+  (check-services)
   (check-boundaries)
   (check-failed-dispatcher)
   (check-abandonment)

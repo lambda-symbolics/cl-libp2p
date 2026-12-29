@@ -8,7 +8,7 @@
 - Keep the libp2p swarm, Tokio runtime and live network objects in Rust.
 - Keep the versioned C ABI small enough to review in full. Isolate CFFI
   declarations from the public Lisp API.
-- Submit connect, open and accept through ABI v4. In [events.rs](shim/src/events.rs),
+- Submit connect, open and accept through ABI v5. In [events.rs](shim/src/events.rs),
   reserve one completion slot per outstanding request. Keep the node and its
   runtime out of spawned tasks. Attach stream handles at collection time.
   Bound unfinished negotiations independently of caller deadlines. Disconnect
@@ -64,6 +64,11 @@ Treat all peer input as hostile.
   behavior and set deadlines for network operations.
 
 ## Testing and release checks
+See [the stream patch](shim/vendor/libp2p-stream/PATCH.md) for the sender
+cleanup required under connection churn. Test new releases against the
+[standalone Go and Rust peers](tests/interop/README.md) and run the
+[stress harness](docs/stress.md). On a Docker host run `bash tests/linux.sh`
+for the native Linux flake checks.
 
 For implementation changes, run the applicable checks in CI on supported
 platforms. Record the toolchain, target and any coverage gaps. A skipped

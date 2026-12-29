@@ -1,0 +1,25 @@
+# Vendored from rust-libp2p 7171dce2f90c05ba7892d4ba926abb1881db27c7,
+# protocols/stream. See LICENSE and PATCH.md.
+[package]
+name = "libp2p-stream"
+version = "0.5.0-alpha"
+edition = "2024"
+rust-version = "1.88.0"
+license = "MIT"
+repository = "https://github.com/libp2p/rust-libp2p"
+publish = false
+
+[dependencies]
+futures = "0.3"
+libp2p-core = "0.44.0"
+libp2p-identity = { version = "0.3.0", features = ["peerid"] }
+libp2p-swarm = "0.48.0"
+rand = "0.10"
+tracing = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[lints.clippy]
+type_complexity = "allow"

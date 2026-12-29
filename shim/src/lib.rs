@@ -4,7 +4,10 @@
 mod buffer;
 mod events;
 mod handles;
+mod identity;
+mod network;
 mod node;
+mod services;
 
 pub use buffer::MAX_TEXT;
 pub use events::{ACCEPT, CONNECT, OPEN};
@@ -43,7 +46,7 @@ fn boundary(id: i64, op: impl FnOnce() -> Result<i64> + std::panic::UnwindSafe) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn clp2p_abi_version() -> u32 {
-    4
+    5
 }
 
 /// # Safety
@@ -57,6 +60,82 @@ pub unsafe extern "C" fn clp2p_node_new(addr: *const u8, len: usize) -> i64 {
     })
 }
 
+/// # Safety
+/// Both input spans must be readable through return, as specified in clp2p.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_node_configured(
+    addr: *const u8,
+    len: usize,
+    path: *const u8,
+    plen: usize,
+    flags: u32,
+) -> i64 {
+    boundary(0, || {
+        // SAFETY: both caller-owned input spans are initialized and stable.
+        let (listen, path) = unsafe { (buffer::text(addr, len)?, buffer::text(path, plen)?) };
+        handles::add_node(node::Node::configured(&listen, &path, flags)?)
+    })
+}
+
+/// # Safety
+/// The UTF-8 path must be readable through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_identity_generate(path: *const u8, len: usize) -> i64 {
+    boundary(0, || {
+        // SAFETY: caller provides a readable path.
+        identity::generate(&unsafe { buffer::text(path, len) }?)?;
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// Both UTF-8 paths must be readable through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_identity_copy(
+    src: *const u8,
+    len: usize,
+    dst: *const u8,
+    dlen: usize,
+) -> i64 {
+    boundary(0, || {
+        // SAFETY: caller provides two readable paths.
+        let (from, to) = unsafe { (buffer::text(src, len)?, buffer::text(dst, dlen)?) };
+        identity::copy(&from, &to)?;
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// Inputs must be readable and the disjoint output exclusively writable as in clp2p.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clp2p_service(
+    id: i64,
+    op: *const u8,
+    olen: usize,
+    arg: *const u8,
+    alen: usize,
+    data: *const u8,
+    len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    boundary(id, || {
+        if cap < buffer::MAX {
+            return Err(Error::Short);
+        }
+        let node = handles::node(id)?;
+        // SAFETY: the three readable spans are stable until copied.
+        let (op, arg, data) = unsafe {
+            (
+                buffer::text(op, olen)?,
+                buffer::text(arg, alen)?,
+                buffer::copy(data, len, buffer::MAX)?,
+            )
+        };
+        // SAFETY: output is exclusive and validated before the command runs.
+        unsafe { buffer::output(dst, cap, || node.service(op, arg, data)) }
+    })
+}
 /// # Safety
 /// `dst` must supply `cap` exclusive writable bytes as specified in clp2p.h.
 #[unsafe(no_mangle)]

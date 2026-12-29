@@ -8,13 +8,20 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [workspace]
-members = ["fuzz"]
-default-members = ["."]
+members = ["fuzz", "vendor/libp2p-stream"]
+default-members = [".", "vendor/libp2p-stream"]
 
 [dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"
+zeroize = "1"
 futures = "0.3"
-libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "ed25519"] }
-libp2p-stream = "=0.5.0-alpha"
+libp2p = { version = "0.57.1", default-features = false, features = [
+    "tokio", "tcp", "noise", "yamux", "macros", "ed25519", "identify", "ping",
+    "mdns", "kad", "dns", "quic", "autonat", "relay", "dcutr", "gossipsub",
+] }
+libp2p-stream = { path = "vendor/libp2p-stream" }
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

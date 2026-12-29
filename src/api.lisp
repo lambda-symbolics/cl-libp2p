@@ -83,16 +83,24 @@
                            (cond ((failure node) (return))
                                  ((eq kind :failure) (setf reason status) (return))
                                  ((eq kind :complete) (complete node id status))
-                                 (t (enqueue node kind peer) nil)))))
+                                 (t (unless (eq kind :overflow)
+                                      (record-transition node kind peer))
+                                    (enqueue node kind peer) nil)))))
                    (cond ((integerp outcome) (ffi:release outcome))
                          (outcome (setf reason outcome) (return))))))
            (error () (setf reason :dispatcher-error)))
       (shutdown node reason))))
 
-(defun make-node (&key (listen ""))
-  "Create a fresh identity. Omit LISTEN for a dial-only node."
+(defun service (node operation &optional (arg "") data)
+  (checked (ffi:service (handle node) operation arg data) operation))
+
+(defun make-node (&key (listen "") identity services)
+  "Listen or dial with a fresh identity or a persistent key file."
   (ffi:ensure-library)
-  (let ((id (checked (ffi:new-node (address-string listen)) :make-node)) (started nil))
+  (let ((id (checked (ffi:new-node (address-string listen)
+                                    (if identity (identity-path identity) "") services)
+                     :make-node))
+        (started nil))
     (unwind-protect
          (let* ((address (checked (ffi:address id) :node-address))
                 (node (make-instance 'node :handle id :peer (make-peer address))))
@@ -141,7 +149,9 @@
                                 (gethash id (requests node)) request)))
                    #+sbcl (sb-sys:without-interrupts (publish))
                    #-sbcl (publish))))))
-     operation)))
+     operation)
+    (unless (eq operation :accept) (record-dial node address))
+    request))
 
 (defun connect-async (node address &key (timeout 10))
   (submit (make-instance 'request :node node :operation :connect) (address-string address) "" timeout))
